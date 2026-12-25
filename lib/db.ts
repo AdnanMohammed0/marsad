@@ -71,6 +71,20 @@ const MIGRATIONS = [
    CREATE TABLE accounts (id INTEGER PRIMARY KEY, program_id INTEGER NOT NULL, hunt_id INTEGER, label TEXT NOT NULL, username TEXT NOT NULL,
      email TEXT NOT NULL, secret_enc TEXT NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);`,
   `ALTER TABLE hunts ADD COLUMN allowance TEXT;`,
+  `ALTER TABLE hunts ADD COLUMN keep_until TEXT;
+   ALTER TABLE hunts ADD COLUMN keep_next TEXT;
+   ALTER TABLE hunts ADD COLUMN keep_per_day INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE hunts ADD COLUMN keep_round INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE hunts ADD COLUMN keep_quiet INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE hunts ADD COLUMN keep_fails INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE hunts ADD COLUMN keep_note TEXT;`,
+  `ALTER TABLE accounts ADD COLUMN session_enc TEXT;
+   ALTER TABLE accounts ADD COLUMN session_at TEXT;
+   CREATE TABLE coverage (id INTEGER PRIMARY KEY, program_id INTEGER NOT NULL, hunt_id INTEGER NOT NULL, origin TEXT NOT NULL, path TEXT NOT NULL,
+     method TEXT NOT NULL, check_id TEXT NOT NULL, result TEXT NOT NULL, note TEXT NOT NULL, evidence TEXT NOT NULL, first_at TEXT NOT NULL, created_at TEXT NOT NULL,
+     UNIQUE(program_id, origin, path, method, check_id));
+   CREATE TABLE scripts (id INTEGER PRIMARY KEY, program_id INTEGER NOT NULL, key TEXT NOT NULL, hash TEXT NOT NULL, routes TEXT NOT NULL, seen_at TEXT NOT NULL, UNIQUE(program_id, key));
+   CREATE TABLE changes (id INTEGER PRIMARY KEY, program_id INTEGER NOT NULL, script TEXT NOT NULL, routes TEXT NOT NULL, created_at TEXT NOT NULL, handled_at TEXT);`,
 ]
 
 export const dataDir = () => path.resolve(/* turbopackIgnore: true */ process.env.MARSAD_DATA_DIR ?? 'data')

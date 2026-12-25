@@ -12,8 +12,11 @@ export type Endpoint = {
 const STATIC = /\.(?:css|js|mjs|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|mp4|webm|pdf)$/i
 const ID = /^(?:\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,})$/i
 
+/** A long random value, such as a sign-in token. */
+const TOKEN = /^(?=.*\d)(?=.*[a-z])(?=.*[A-Z])[\w-]{20,}$/
+
 /** Paths that differ only by an identifier are one endpoint. */
-export const template = (pathname: string) => pathname.split('/').map((s) => (ID.test(s) ? '{id}' : s)).join('/') || '/'
+export const template = (pathname: string) => pathname.split('/').map((s) => (ID.test(s) || TOKEN.test(s) ? '{id}' : s)).join('/') || '/'
 
 export function links(row: Pick<HttpLog, 'url' | 'res_headers' | 'res_body'>): string[] {
   const type = String(JSON.parse(row.res_headers ?? '{}')['content-type'] ?? '')

@@ -69,6 +69,8 @@ test('the map tells apart findings, tested, requested and never requested, and k
   assert.deepEqual(m['/cart'].params, ['item', 'qty'])
   assert.match(mapText(program_id), /linked, never requested: \? .*\/cart params item, qty/)
   assert.equal(template('/u/3f2b8c1e-1111-2222-3333-444455556666/x'), '/u/{id}/x')
+  assert.equal(template('/login/aB3dE-gH1jK_mN0pQ2sT4v'), '/login/{id}')
+  assert.equal(template('/guides/business-license-2024-renewal'), '/guides/business-license-2024-renewal')
 })
 
 test('a note about an odd path does not break the map', async () => {

@@ -68,6 +68,8 @@ function messageFor(e: HuntEvent): { text: string; buttons?: Button[] } | null {
   }
   if (e.type === 'question') return { text: `Hunt #${e.hunt_id} has a question. Answer it on the hunt page in the app.\n\n${String(d.text).slice(0, 800)}` }
   if (e.type === 'finding') return { text: `New ${d.severity} finding, hunt #${e.hunt_id}\n${d.title}\n\nWritten by an AI model and not reviewed yet.` }
+  if (e.type === 'change') return { text: `The target released new code, hunt #${e.hunt_id}. A script names ${d.routes.length} new ${d.routes.length === 1 ? 'address' : 'addresses'}. The next round of a hunt that keeps going starts with them.` }
+  if (e.type === 'keep' && d.ended) return { text: `Hunt #${e.hunt_id} no longer keeps going: ${d.note}` }
   if (e.type === 'verdict') return { text: `Second agent, check #${e.hunt_id}: ${String(d.verdict).replaceAll('_', ' ')}\n\n${String(d.text).slice(0, 600)}` }
   if (e.type === 'status' && ['completed', 'failed', 'stopped'].includes(d.status)) {
     const h = get<Hunt>('SELECT * FROM hunts WHERE id = ?', e.hunt_id)

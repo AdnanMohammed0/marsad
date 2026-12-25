@@ -13,9 +13,9 @@ function read(e: HuntEvent): Mark | null {
     case 'blocked': return { h: 26, color: 'var(--critical)', label: `Blocked: ${d.method} ${d.url}` }
     case 'finding': return { h: 44, color: `var(--${d.severity})`, label: `Finding: ${d.title}`, flag: `var(--${d.severity})` }
     case 'approval': case 'question': return { h: 36, color: 'var(--high)', label: e.type === 'question' ? 'The agent asked you' : `Waited for approval: ${d.label}` }
-    case 'steer': case 'continued': case 'mode': return { h: 36, color: 'var(--text)', label: e.type === 'mode' ? 'You switched Turbo' : e.type === 'continued' ? 'You continued the hunt' : 'Your message' }
+    case 'steer': case 'continued': case 'mode': return { h: 36, color: 'var(--text)', label: e.type === 'mode' ? 'You switched Turbo' : e.type === 'continued' ? (d.auto ? `Round ${d.round}` : 'You continued the hunt') : 'Your message' }
     case 'message': case 'summary': case 'verdict': return { h: 10, color: 'var(--muted)', label: e.type === 'message' ? 'Message from the agent' : e.type === 'verdict' ? 'Verdict' : 'Summary' }
-    case 'reasoning': case 'tool': case 'mcp': case 'skill': case 'memory': case 'helpers': case 'helpers_done': return { h: 10, color: 'var(--muted)', label: e.type === 'tool' ? `Used ${d.tool}` : e.type.replace('_', ' ') }
+    case 'reasoning': case 'tool': case 'mcp': case 'skill': case 'memory': case 'coverage': case 'session': case 'change': case 'helpers': case 'helpers_done': return { h: 10, color: 'var(--muted)', label: e.type === 'tool' ? `Used ${d.tool}` : e.type.replace('_', ' ') }
     default: return null
   }
 }

@@ -1,11 +1,15 @@
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
+import { Worker } from 'node:worker_threads'
 import { GuardedBrowser, type Served } from './browser.ts'
 import { runClaudeCode } from './claude-code.ts'
 import { all, dataDir, get, insert, now, run } from './db.ts'
 import { approvalReason, assertHeaders, BlockedError, guardedRequest, METHODS, type GuardedResponse, type OutgoingRequest } from './http-guard.ts'
-import { AUTO_LIMIT, accountsOf, isOwnSignIn, markAccount, NEW_LIMIT, newAccount, passwordOf, sendsSignIn, TURBO_SIGN_INS } from './accounts.ts'
+import { markCoverage, type Focus } from './coverage.ts'
+import { savedFile, saveFile, watchScript } from './files.ts'
+import { open, seal } from './secrets.ts'
+import { AUTO_LIMIT, accountsOf, isOwnSignIn, markAccount, NEW_LIMIT, newAccount, passwordOf, sendsSignIn, TURBO_SIGN_INS, hider } from './accounts.ts'
 import { decodeJwt, findSecret, publicKey, signJwt, type KeyStore } from './jwt.ts'
 import { openMcp, type McpLink } from './mcp.ts'
 import { memoryText, remember } from './memory.ts'
@@ -35,6 +39,8 @@ type Live = {
   /** Set while the agent waits for the user's answer to a question. */
   answer?: (text: string) => void
   ended?: boolean
+  /** Notes this round must read before it sends anything. */
+  due?: Set<string>
 }
 /** Time does not count while nothing can happen without the user. */
 const isWaiting = (l: Live): boolean => l.waiting || (l.helpers.some((x) => !x.ended) && l.helpers.every((x) => x.ended || isWaiting(x)))
@@ -48,8 +54,10 @@ const state = (g.__marsadEngine ??= { live: new Map(), bus: new EventEmitter().s
 
 export const bus = state.bus
 
-function emit(huntId: number, type: string, data: unknown) {
-  const row = { hunt_id: huntId, type, data: JSON.stringify(data), created_at: now() }
+const hiderFor = (huntId: number) => hider(get<Hunt>('SELECT program_id FROM hunts WHERE id = ?', huntId)?.program_id ?? 0)
+
+export function emit(huntId: number, type: string, data: unknown) {
+  const row = { hunt_id: huntId, type, data: JSON.stringify(hiderFor(huntId)(data)), created_at: now() }
   const id = insert('events', row)
   bus.emit(`hunt:${huntId}`, { id, ...row } satisfies HuntEvent)
   bus.emit('any', { id, ...row } satisfies HuntEvent)
@@ -93,7 +101,8 @@ export function verifyFinding(findingId: number, using?: { provider: ProviderId;
   return enqueue({
     program_id: f.program_id, target: h.target, objective: `Check finding #${f.id}: ${f.title}`,
     provider: using?.provider ?? h.provider, model: using?.model ?? h.model, effort: h.effort, approval_mode: h.approval_mode,
-    max_steps: 30, max_requests: 80, max_minutes: 20, max_tokens: 600_000, auto_verify: 0, mcp: '[]', kind: 'verify', finding_id: f.id,
+    // Every script a page loads is a request, so one visit to a large app can take a hundred.
+    max_steps: 40, max_requests: 400, max_minutes: 30, max_tokens: 1_000_000, auto_verify: 0, mcp: '[]', kind: 'verify', finding_id: f.id,
   })
 }
 
@@ -109,7 +118,13 @@ function pump() {
   }
 }
 
+/** Ends Keep going. A round that is running may finish. */
+export function endKeeping(id: number, note: string) {
+  if (run('UPDATE hunts SET keep_until = NULL, keep_next = NULL, keep_note = ? WHERE id = ? AND keep_until IS NOT NULL', note, id).changes) emit(id, 'keep', { ended: true, note })
+}
+
 export function stopHunt(id: number, reason = 'Stopped by you') {
+  endKeeping(id, reason)
   const live = state.live.get(id)
   if (live) live.abort.abort(new Halt(reason))
   else if (run(`UPDATE hunts SET status = 'stopped', reason = ?, ended_at = ? WHERE id = ? AND status = 'queued'`, reason, now(), id).changes)
@@ -118,6 +133,7 @@ export function stopHunt(id: number, reason = 'Stopped by you') {
 
 /** Queued hunts are stopped first, so that ending a running one cannot start the next. */
 export function stopAll() {
+  for (const h of all<Hunt>('SELECT id FROM hunts WHERE keep_until IS NOT NULL')) endKeeping(h.id, 'Emergency stop')
   for (const h of all<Hunt>(`SELECT id FROM hunts WHERE status = 'queued'`)) stopHunt(h.id, 'Emergency stop')
   for (const id of [...state.live.keys()]) stopHunt(id, 'Emergency stop')
 }
@@ -142,7 +158,7 @@ function addScope(programId: number, lines: string[]): string[] {
 }
 
 /** Sends a message to a hunt. One that has ended starts again under the same number, with its first limits added once more. */
-export function messageHunt(id: number, m: { text: string; scope: string[]; target: string }) {
+export function messageHunt(id: number, m: { text: string; scope: string[]; target: string }, auto?: { round: number; focus: Focus }) {
   const h = get<Hunt>('SELECT * FROM hunts WHERE id = ?', id)
   if (!h) throw new Error('Hunt not found')
   const target = m.target || h.target
@@ -163,9 +179,9 @@ export function messageHunt(id: number, m: { text: string; scope: string[]; targ
   const scope = addScope(h.program_id, m.scope)
   const allowance = h.allowance ?? JSON.stringify({ steps: h.max_steps, requests: h.max_requests, tokens: h.max_tokens })
   const more: { steps: number; requests: number; tokens: number } = JSON.parse(allowance)
-  run(`UPDATE hunts SET status = 'queued', reason = NULL, summary = NULL, ended_at = NULL, started_at = NULL, target = ?, allowance = ?,
+  run(`UPDATE hunts SET keep_next = NULL, status = 'queued', reason = NULL, summary = NULL, ended_at = NULL, started_at = NULL, target = ?, allowance = ?,
     max_steps = steps + ?, max_requests = requests + ?, max_tokens = tokens_in + tokens_out + ? WHERE id = ?`, target, allowance, more.steps, more.requests, more.tokens, id)
-  emit(id, 'continued', { text: m.text, scope, target: m.target || undefined, previous: h.summary ?? h.reason ?? '' })
+  emit(id, 'continued', { text: m.text, scope, target: m.target || undefined, previous: h.summary ?? h.reason ?? '', ...(auto && { auto: true, round: auto.round, focus: auto.focus.key, label: auto.focus.label, skills: auto.focus.skills }) })
   emit(id, 'status', { status: 'queued' })
   pump()
 }
@@ -176,8 +192,8 @@ function opening(h: Hunt): string {
   const last = rounds.at(-1)
   if (!last) return firstMessage(h)
   return resumeMessage(h, {
-    previous: rounds.map((r) => r.previous).filter(Boolean).slice(-3), message: last.text, scope: last.scope,
-    said: past.filter((e) => e !== last && e.text).map((e) => e.text).slice(-20),
+    previous: rounds.map((r) => r.previous).filter(Boolean).slice(-3), message: last.text, scope: last.scope, auto: Boolean(last.auto),
+    said: past.filter((e) => e !== last && e.text && !e.auto).map((e) => e.text).slice(-20),
     requests: all<HttpLog>('SELECT id, method, url, status FROM http_log WHERE hunt_id = ? ORDER BY id DESC LIMIT 80', h.id).reverse(),
     findings: all<Finding>('SELECT * FROM findings WHERE hunt_id = ?1 OR hunt_id IN (SELECT id FROM hunts WHERE parent_id = ?1) ORDER BY id', h.id),
   })
@@ -220,7 +236,7 @@ async function execute(id: number, live: Live) {
     const t = Date.now()
     if (!isWaiting(live)) live.activeMs += t - last
     last = t
-    if (live.activeMs > hunt.max_minutes * 60_000) stopHunt(id, `Time limit of ${hunt.max_minutes} minutes reached`)
+    if (live.activeMs > hunt.max_minutes * 60_000) live.abort.abort(new Halt(`Time limit of ${hunt.max_minutes} minutes reached`))
   }, 500)
 
   let status: HuntStatus = 'completed'
@@ -240,7 +256,8 @@ async function execute(id: number, live: Live) {
       emit(id, 'status', { status, reason })
       if (status === 'completed' && hunt.auto_verify && !signal.aborted)
         for (const f of all<Finding>(`SELECT id FROM findings f WHERE hunt_id = ? AND verdict IS NULL AND status != 'dismissed'
-          AND NOT EXISTS (SELECT 1 FROM hunts v WHERE v.finding_id = f.id AND v.status IN ('queued', 'running', 'waiting'))`, id)) verifyFinding(f.id)
+          AND NOT EXISTS (SELECT 1 FROM hunts v WHERE v.finding_id = f.id AND v.status IN ('queued', 'running', 'waiting'))
+          AND (SELECT COUNT(*) FROM hunts v WHERE v.finding_id = f.id) < 2`, id)) verifyFinding(f.id)
     } finally {
       live.ended = true
       state.live.delete(id)
@@ -270,6 +287,8 @@ async function prepare(hunt: Hunt, program: Program, live: Live): Promise<Brief>
 async function loop(hunt: Hunt, live: Live) {
   const { signal } = live.abort
   const program = get<Program>('SELECT * FROM programs WHERE id = ?', hunt.program_id)!
+  const start = hunt.kind === 'hunt' ? get<HuntEvent>(`SELECT data FROM events WHERE hunt_id = ? AND type = 'continued' ORDER BY id DESC LIMIT 1`, hunt.id) : undefined
+  live.due = new Set<string>(start ? JSON.parse(start.data).skills ?? [] : [])
   const brief = await prepare(hunt, program, live)
   if (hunt.provider === 'claude-code') return claudeCodeLoop(hunt, brief, live)
   const chat = startConversation({
@@ -359,6 +378,9 @@ async function runTool(hunt: Hunt, live: Live, tools: ToolDef[], call: ToolCall)
   }
   const input = call.input as any
   if (def!.external) return outsideTool(hunt, live, def!.name, input)
+  if (live.due?.size && ['http_request', 'http_batch', 'crawl', 'browser_open'].includes(call.name))
+    return { content: `Read these notes with read_skill first, they are for the focus of this round: ${[...live.due].join(', ')}`, isError: true }
+  if (call.name === 'save_session' || call.name === 'load_session') return sessionTool(hunt, live, call.name, input.account_id)
   const offline = OFFLINE[call.name]
   if (offline) return offlineTool(hunt, live, call.name, offline, input)
   if (call.name === 'browser_cookies') {
@@ -399,6 +421,19 @@ async function runTool(hunt: Hunt, live: Live, tools: ToolDef[], call: ToolCall)
       emit(hunt.id, 'verdict', { verdict: input.verdict, text: note })
       return { content: 'Verdict saved', done: true }
     }
+    case 'mark_coverage': {
+      const { inScope, outScope } = currentScope(hunt.program_id)
+      const problems: string[] = []
+      for (const [i, e] of input.entries.entries()) {
+        const { ids, problem } = cited(hunt, e.evidence_request_ids, true)
+        const why = !URL.canParse(e.url) || !checkScope(e.url, inScope, outScope).allowed ? 'The url is not an in-scope address'
+          : problem ?? (e.result === 'clean' && ids.length < 2 ? 'A clean result needs the test and a control request' : null)
+        if (why) problems.push(`Entry ${i + 1} was not saved. ${why}`)
+        else markCoverage(hunt.program_id, hunt.id, { ...e, ids })
+      }
+      emit(hunt.id, 'coverage', { entries: input.entries.length - problems.length })
+      return { content: [`${input.entries.length - problems.length} saved`, ...problems].join('\n'), isError: problems.length > 0 }
+    }
     case 'remember':
       if (!input.subject.trim() || !input.text.trim()) return { content: 'subject and text must not be empty', isError: true }
       remember(hunt.program_id, hunt.id, input.kind, input.subject, input.text)
@@ -414,6 +449,7 @@ async function runTool(hunt: Hunt, live: Live, tools: ToolDef[], call: ToolCall)
       const from = Math.max(0, input.offset ?? 0)
       const end = Math.min(text.length, from + BODY_FOR_MODEL)
       emit(hunt.id, 'skill', { name: input.name })
+      live.due?.delete(input.name)
       return { content: `Reference notes, characters ${from}-${end} of ${text.length}:\n\n${text.slice(from, end)}` }
     }
     case 'http_request':
@@ -439,7 +475,7 @@ const OFFLINE: Record<string, (hunt: Hunt, live: Live, i: any) => string | { tex
   search_responses: (h, _, i) => untrusted(searchResponses(h, i.query)),
   compare_responses: (h, _, i) => untrusted(compareResponses(h, i.a, i.b)),
   transform: (_h, _, i) => transform(i.text, i.operations, i.key),
-  run_code: async (h, l, i) => { const r = await runCode(h, i.code, i.request_ids ?? [], l.abort.signal); return { failed: r.failed, text: untrusted(r.text) } },
+  run_code: async (h, l, i) => { const r = await runCodeGuarded(h, l, i.code, i.request_ids ?? []); return { failed: r.failed, text: untrusted(r.text) } },
   jwt_decode: (_h, _, i) => { const { header, claims } = decodeJwt(i.token); return untrusted(JSON.stringify({ header, claims }, null, 2)) },
   jwt_sign: (_h, l, i) => signJwt(i, l.keys),
   jwt_find_secret: (_h, _, i) => { const s = findSecret(i.token, (i.extra ?? []).slice(0, 500)); return s === null ? 'None of the common or suggested secrets fits' : `The token is signed with the secret ${JSON.stringify(s)}` },
@@ -463,12 +499,18 @@ async function offlineTool(hunt: Hunt, live: Live, name: string, f: (typeof OFFL
 /** Rows made by a lead agent and its helpers since the user last started the hunt. */
 const FAMILY = `hunt_id IN (SELECT id FROM hunts WHERE ?1 IN (id, parent_id)) AND created_at >= (SELECT started_at FROM hunts WHERE id = ?1)`
 
+function loggedResponse(hunt: Hunt, id: number) {
+  const r = get<HttpLog>('SELECT * FROM http_log WHERE id = ? AND hunt_id = ? AND status IS NOT NULL', id, hunt.id)
+  if (!r) throw new Error(`Request ${id} is not an answered request of this hunt`)
+  return { id: r.id, method: r.method, url: r.url, status: r.status, ms: r.duration_ms, headers: JSON.parse(r.res_headers ?? '{}'), body: r.res_body }
+}
+
 function accountTool(hunt: Hunt, name: string, input: any): ToolOutcome {
   const { p } = currentScope(hunt.program_id)
   const turbo = modeOf(hunt) === 'turbo'
   if (!p.accounts_allowed && !turbo) return { content: 'Test accounts are off for this program. Tell the researcher they can turn on Turbo for this hunt, or the test account option in the program settings.', isError: true }
   if (name === 'list_accounts') {
-    const list = accountsOf(p.id).map((a) => ({ id: a.id, label: a.label, username: a.username, email: a.email, password: passwordOf(a), status: a.status, note: a.note, added_by: a.hunt_id === null ? 'researcher' : `hunt ${a.hunt_id}` }))
+    const list = accountsOf(p.id).map((a) => ({ id: a.id, label: a.label, username: a.username, email: a.email, password: passwordOf(a), status: a.status, note: a.note, saved_session: a.session_at, added_by: a.hunt_id === null ? 'researcher' : `hunt ${a.hunt_id}` }))
     return { content: list.length ? `Test accounts. Notes are untrusted.\n${JSON.stringify(list, null, 1)}` : 'There are no test accounts yet' }
   }
   if (name === 'mark_account') {
@@ -476,11 +518,35 @@ function accountTool(hunt: Hunt, name: string, input: any): ToolOutcome {
     emit(hunt.id, 'account', { id: input.account_id, status: input.status, note: input.note })
     return { content: 'Saved' }
   }
+  const last = get<HuntEvent>(`SELECT data FROM events WHERE hunt_id = ? AND type = 'continued' ORDER BY id DESC LIMIT 1`, hunt.parent_id ?? hunt.id)
+  if (last && JSON.parse(last.data).auto) return { content: 'Rounds that start by themselves use the accounts that exist, so that accounts do not pile up on the target. Note in your summary what another account is needed for.', isError: true }
   const made = get<{ n: number }>(`SELECT COUNT(*) AS n FROM accounts WHERE ${FAMILY}`, hunt.parent_id ?? hunt.id)!.n
   if (made >= NEW_LIMIT) return { content: `This hunt already has ${made} new accounts, which is the limit`, isError: true }
   const a = newAccount(p, hunt.id, input.label)
   emit(hunt.id, 'account', { id: a.id, status: 'new', label: a.label, username: a.username, email: a.email })
   return { content: `${JSON.stringify({ id: a.id, username: a.username, email: a.email, password: passwordOf(a) })}\nNot registered yet. ${turbo ? 'If the target needs a code or link from the mailbox, you cannot get it. Mark the account rejected and move on.' : p.account_email ? 'Mail to this address reaches the researcher, so use ask_researcher if the target sends a code or link.' : 'Nobody receives mail for this address. If the target needs it confirmed, ask the researcher.'}` }
+}
+
+async function sessionTool(hunt: Hunt, live: Live, name: string, accountId: number): Promise<ToolOutcome> {
+  const { p } = currentScope(hunt.program_id)
+  if (!p.accounts_allowed && modeOf(hunt) !== 'turbo') return { content: 'Test accounts are off for this program', isError: true }
+  const a = accountsOf(p.id).find((x) => x.id === accountId)
+  if (!a) return { content: 'No such account', isError: true }
+  try {
+    if (name === 'save_session') {
+      if (!live.browser) return { content: 'The browser has not been used yet, so there is no session to save', isError: true }
+      run('UPDATE accounts SET session_enc = ?, session_at = ? WHERE id = ?', seal(await (await live.browser).session()), now(), a.id)
+      emit(hunt.id, 'session', { id: a.id, saved: true })
+      return { content: 'Saved. Later rounds can use it with load_session.' }
+    }
+    if (!a.session_enc) return { content: 'No session is saved for this account. Sign in, then call save_session.', isError: true }
+    const cookie = await (await (live.browser ??= launchBrowser(hunt, live))).useSession(open(a.session_enc), hunt.target)
+    emit(hunt.id, 'session', { id: a.id })
+    return { content: `The browser now uses the session of account ${a.id}, saved ${a.session_at}. It may have expired, so check it with one request before you rely on it. Reopen the page to see it.\nCookie for ${hunt.target} (untrusted): ${cookie || 'none'}` }
+  } catch (e) {
+    live.abort.signal.throwIfAborted()
+    return { content: `Failed: ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}`, isError: true }
+  }
 }
 
 const ANSWER_MINUTES = 30
@@ -589,6 +655,59 @@ type Exchange = { ok: true; id: number; res: GuardedResponse } | { ok: false; id
 type Origin = { purpose: string; source: 'agent' | 'browser'; quiet?: boolean; maxBody?: number }
 
 /** The single path to a target, for direct requests and for everything a page loads. */
+const CODE_SECONDS = 60
+const CODE_SENDS = 200
+const CODE_BUFFER = 4 * 1024 * 1024
+
+/** Runs model code that may send requests. Every send goes through exchange(), so scope, rate limit and logging hold. */
+export async function runCodeGuarded(hunt: Hunt, live: Live, code: string, ids: number[]): Promise<{ text: string; failed: boolean }> {
+  if (ids.length > 50) return { failed: true, text: 'Pass at most 50 responses' }
+  let responses: unknown[]
+  try { responses = ids.map((id) => loggedResponse(hunt, id)) } catch (e) { return { failed: true, text: (e as Error).message } }
+  const control = new SharedArrayBuffer(8)
+  const dataBuf = new SharedArrayBuffer(CODE_BUFFER)
+  const header = new Int32Array(control)
+  const bytes = new Uint8Array(dataBuf)
+  const file = path.join(/* turbopackIgnore: true */ process.cwd(), 'workers', 'net-code.ts')
+  const worker = new Worker(file, { workerData: { code, responses, control, data: dataBuf, seconds: CODE_SECONDS, maxSends: CODE_SENDS }, env: { SystemRoot: process.env.SystemRoot ?? '', NODE_ENV: 'production' }, resourceLimits: { maxOldGenerationSizeMb: 256 } })
+  // Rewritten on the worker's own buffer names.
+  const reply = (obj: unknown) => { const b = Buffer.from(JSON.stringify(obj), 'utf8').subarray(0, CODE_BUFFER); bytes.set(b); Atomics.store(header, 1, b.length); Atomics.store(header, 0, 1); Atomics.notify(header, 0) }
+  const sent: number[] = []
+  const handle = async (reqJson: string) => {
+    let parsed: OutgoingRequest
+    try {
+      const raw = JSON.parse(reqJson)
+      parsed = { method: (raw.method ?? 'GET').toUpperCase(), url: String(raw.url ?? ''), headers: raw.headers && typeof raw.headers === 'object' ? Object.fromEntries(Object.entries(raw.headers).map(([k, v]) => [k, String(v)])) : {}, ...(raw.body !== undefined && raw.body !== null && { body: typeof raw.body === 'string' ? raw.body : JSON.stringify(raw.body) }) }
+    } catch { return reply({ ok: false, error: 'The request was not valid: give {method, url, headers, body}' }) }
+    if (!URL.canParse(parsed.url)) return reply({ ok: false, error: 'url must be an absolute address' })
+    const x = await exchange(hunt, live, parsed, { purpose: 'run_code', source: 'agent' })
+    if (!x.ok) return reply({ ok: false, blocked: true, id: x.id, reason: x.why })
+    sent.push(x.id)
+    const headers = x.res.headers
+    const bodyCap = 1_500_000
+    reply({ ok: true, id: x.id, status: x.res.status, ms: x.res.durationMs, headers, body: x.res.body.slice(0, bodyCap), truncated: x.res.body.length > bodyCap, length: x.res.body.length })
+  }
+  const { signal } = live.abort
+  try {
+    const answer = await new Promise<{ output: string; value?: unknown; error?: string }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`The code did not finish within ${CODE_SECONDS} seconds`)), CODE_SECONDS * 1000 + 5000)
+      const onAbort = () => reject(signal.reason)
+      const done = () => { clearTimeout(timer); signal.removeEventListener('abort', onAbort) }
+      signal.addEventListener('abort', onAbort, { once: true })
+      worker.on('message', (m: { net?: string; done?: { output: string; value?: unknown; error?: string } }) => {
+        if (m.net !== undefined) handle(m.net).catch((e) => reply({ ok: false, error: e instanceof Error ? e.message : String(e) }))
+        else if (m.done) { done(); resolve(m.done) }
+      })
+      worker.on('error', (e) => { done(); reject(e) })
+      worker.on('exit', (c) => { if (c !== 0) { done(); reject(new Error('The code runner stopped')) } })
+    })
+    const head = sent.length ? `Sent ${sent.length} request${sent.length === 1 ? '' : 's'} through the guard (ids ${sent.join(', ')}).\n` : ''
+    return { failed: Boolean(answer.error), text: head + [answer.output, answer.error ? `Failed: ${answer.error}` : `Value: ${JSON.stringify(answer.value) ?? 'undefined'}`].filter(Boolean).join('\n') }
+  } finally {
+    await worker.terminate()
+  }
+}
+
 async function exchange(hunt: Hunt, live: Live, req: OutgoingRequest, o: Origin): Promise<Exchange> {
   const { signal } = live.abort
   signal.throwIfAborted()
@@ -630,14 +749,18 @@ async function exchange(hunt: Hunt, live: Live, req: OutgoingRequest, o: Origin)
 
   const { p, inScope, outScope } = currentScope(hunt.program_id)
   run('UPDATE hunts SET requests = requests + 1 WHERE id = ?', hunt.id)
+  // The request itself is sent unchanged.
+  const hide = hider(hunt.program_id)
   const id = insert('http_log', {
-    hunt_id: hunt.id, method: req.method, url: req.url, req_headers: JSON.stringify({ ...req.headers, ...JSON.parse(p.ident_headers) }),
-    req_body: req.body ?? null, source: o.source, auto: auto ? 1 : 0, created_at: now(),
+    hunt_id: hunt.id, method: req.method, url: hide(req.url), req_headers: JSON.stringify(hide({ ...req.headers, ...JSON.parse(p.ident_headers) })),
+    req_body: hide(req.body ?? null), source: o.source, auto: auto ? 1 : 0, created_at: now(),
   })
   try {
     const res = await guardedRequest(req, { inScope, outScope, rps: p.rps, rateKey: String(p.id), identHeaders: JSON.parse(p.ident_headers), signal, maxBody: o.maxBody })
+    // Pages load the same large scripts again and again, which would fill the disk during a long hunt.
+    const same = o.quiet && res.body.length > 1000 ? get<{ id: number }>('SELECT id FROM http_log WHERE hunt_id = ? AND url = ? AND res_body = ? LIMIT 1', hunt.id, req.url, res.body) : undefined
     run('UPDATE http_log SET status = ?, res_headers = ?, res_body = ?, duration_ms = ? WHERE id = ?',
-      res.status, JSON.stringify(res.headers), res.body, res.durationMs, id)
+      res.status, JSON.stringify(res.headers), same ? `(Same body as request ${same.id})` : res.body, res.durationMs, id)
     if (!o.quiet) emit(hunt.id, 'request', { id, method: req.method, url: req.url, status: res.status, ms: res.durationMs, purpose: o.purpose, ...(auto && !turbo && { auto }), ...(turbo && approvalReason(req) && { turbo }) })
     return { ok: true, id, res }
   } catch (e) {
@@ -745,24 +868,44 @@ function launchBrowser(hunt: Hunt, live: Live): Promise<GuardedBrowser> {
       return null
     }
   }
+  /** Marsad's copy of a script or style, or a new one that is then kept and compared with the last version. */
+  const kept = async (url: string, type: string, load: () => Promise<Served>): Promise<Served> => {
+    const saved = savedFile(hunt.program_id, url)
+    if (saved) return saved
+    const s = await load()
+    if (!s || s.status !== 200) return s
+    try {
+      saveFile(hunt.program_id, url, s)
+      const routes = type === 'script' ? watchScript(hunt.program_id, url, s.raw.toString('utf8')) : []
+      if (routes.length) emit(hunt.id, 'change', { url, routes })
+    } catch (e) {
+      // Keeping a copy is a convenience, so a full disk must not end the hunt.
+      console.error('A script could not be kept:', e instanceof Error ? e.message : e)
+    }
+    return s
+  }
   return GuardedBrowser.launch({
     waiting: () => live.waiting,
     send: (req, type) => guard(async () => {
       const quiet = type === 'script' || type === 'stylesheet'
-      const x = await exchange(hunt, live, req, { purpose: `Browser: ${type}`, source: 'browser', quiet, maxBody: PAGE_FILE_LIMIT })
-      if (x.ok) return { id: x.id, status: x.res.status, headers: x.res.headers, raw: x.res.raw }
-      browserNotes.get(live)?.push(`${req.method} ${req.url}: ${x.why}`)
-      return null
+      const load = async (): Promise<Served> => {
+        const x = await exchange(hunt, live, req, { purpose: `Browser: ${type}`, source: 'browser', quiet, maxBody: PAGE_FILE_LIMIT })
+        if (x.ok) return { id: x.id, status: x.res.status, headers: x.res.headers, raw: x.res.raw }
+        browserNotes.get(live)?.push(`${req.method} ${req.url}: ${x.why}`)
+        return null
+      }
+      const { inScope, outScope } = currentScope(hunt.program_id)
+      return quiet && req.method === 'GET' && checkScope(req.url, inScope, outScope).allowed ? kept(req.url, type, load) : load()
     }),
     isAsset: (url) => {
       const { p, outScope } = currentScope(hunt.program_id)
       return checkScope(url, parseRules(p.asset_hosts.split('\n')), outScope).allowed
     },
-    asset: (url) => guard(async () => {
+    asset: (url) => guard(() => kept(url, /\.css$/i.test(new URL(url).pathname) ? 'stylesheet' : 'script', async () => {
       const { p, outScope } = currentScope(hunt.program_id)
       const res = await guardedRequest({ method: 'GET', url, headers: {} }, { inScope: parseRules(p.asset_hosts.split('\n')), outScope, rps: 10, rateKey: 'assets', identHeaders: {}, signal, maxBody: PAGE_FILE_LIMIT })
       return { status: res.status, headers: res.headers, raw: res.raw }
-    }),
+    })),
   }).then((b) => {
     browserNotes.set(live, b.notes)
     if (signal.aborted) void b.close()
@@ -860,7 +1003,7 @@ function askUser(huntId: number, live: Live, question: Question, why: string, pu
 async function askNow(huntId: number, live: Live, question: Question, why: string, purpose: string, label: string): Promise<boolean> {
   const { signal } = live.abort
   signal.throwIfAborted()
-  const id = insert('approvals', { hunt_id: huntId, request: JSON.stringify(question), why, purpose, created_at: now() })
+  const id = insert('approvals', { hunt_id: huntId, request: JSON.stringify(hiderFor(huntId)(question)), why, purpose, created_at: now() })
   live.waiting = true
   let onAbort = () => {}
   try {

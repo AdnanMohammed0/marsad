@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, Circle, CircleCheck, CircleDot, Copy, OctagonX, Zap } from 'lucide-react'
 import { Ask } from '@/components/ask.tsx'
 import { Inspector } from '@/components/inspector.tsx'
+import { KeepGoing } from './keep.tsx'
 import { Trace } from './trace.tsx'
 import { api } from '@/components/client.ts'
 import { compact, duration, Meter, SeverityTag, StatusTag, VerdictTag } from '@/components/ui.tsx'
@@ -19,7 +20,7 @@ const GROUPS: Record<string, { label: string; types: string[] | null }> = {
   all: { label: 'Everything', types: null },
   talk: { label: 'Messages', types: ['message', 'reasoning', 'steer', 'continued', 'summary', 'question', 'mode'] },
   traffic: { label: 'Requests and pages', types: ['request', 'browser', 'blocked', 'approval', 'decision'] },
-  results: { label: 'Results', types: ['finding', 'verdict', 'summary', 'memory', 'helpers_done'] },
+  results: { label: 'Results', types: ['finding', 'verdict', 'summary', 'memory', 'helpers_done', 'coverage', 'change'] },
 }
 
 function doing(events: HuntEvent[]): string {
@@ -48,6 +49,8 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
   const [sending, setSending] = useState(false)
   const bottom = useRef<HTMLDivElement>(null)
   const active = ['queued', 'running', 'waiting'].includes(hunt.status)
+  /** Between rounds the page keeps listening, so it shows the next one when it starts. */
+  const live = active || hunt.keep_until !== null
 
   useEffect(() => {
     setMounted(true)
@@ -59,7 +62,7 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
   }, [])
 
   useEffect(() => {
-    if (!active) return
+    if (!live) return
     const source = new EventSource(`/api/hunts/${hunt.id}/stream?after=${events.at(-1)?.id ?? 0}`)
     source.onmessage = (m) => {
       const next: Snapshot = JSON.parse(m.data)
@@ -73,7 +76,7 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
     const clock = setInterval(() => tick((n) => n + 1), 1000)
     return () => { source.close(); clearInterval(clock) }
     // The stream resumes by itself; it only needs to reopen when the hunt starts or ends.
-  }, [hunt.id, active]) // eslint-disable-line
+  }, [hunt.id, live]) // eslint-disable-line
 
   const act = (url: string, body?: unknown) => api(url, 'POST', body).then(() => setError(''), (e) => setError(e.message))
   /** These answer with the hunt. One that starts again then opens a new stream, which brings the missing events. */
@@ -121,6 +124,7 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
       {error && <p className="error" role="alert">{error}</p>}
       {active && <div className="now" style={{ '--c': hunt.status === 'waiting' ? 'var(--high)' : 'var(--ice)' } as React.CSSProperties}><i className="pulse" /><div><b className="break">{hunt.status === 'waiting' ? (approval ? 'Waiting for your approval' : 'The agent asked you a question') : hunt.status === 'queued' ? 'Waiting for a free slot' : step ?? 'Working'}</b>{hunt.status === 'running' && <div className="muted small cut">{doing(events)}</div>}</div><span className="num muted" suppressHydrationWarning>{duration(hunt.started_at, null)}</span></div>}
       {hunt.reason && <section className="card" role="status">{hunt.reason}</section>}
+      {hunt.kind === 'hunt' && <KeepGoing hunt={hunt} active={active} busy={sending} change={change} />}
       <Trace events={events} onJump={jump} />
       <div className={`hunt${open === undefined ? '' : ' wide'}`}>
         <section className="feed">
@@ -193,7 +197,8 @@ function Event({ e, time, open, hit, onOpen }: { e: HuntEvent; time: boolean; op
       case 'reasoning': return <details className="muted"><summary>Reasoning</summary><p className="pre small">{d.text}</p></details>
       case 'steer': return <p className="pre said"><b>You:</b> {d.text}</p>
       case 'mode': return <p className="said">{d.mode === 'turbo' ? 'You turned Turbo on. In-scope requests are sent without asking.' : 'You turned Turbo off. Changes wait for your approval again.'}</p>
-      case 'continued': return <div className="said"><p className="pre"><b>You continued the hunt.</b> {d.text}</p>{d.scope.length > 0 && <p className="muted break">Added to the scope: <span className="mono">{d.scope.join(', ')}</span></p>}{d.target && <p className="muted break">New target: <span className="mono">{d.target}</span></p>}</div>
+      case 'keep': return <p className="muted" suppressHydrationWarning>{d.ended ? `Keep going ended: ${d.note}.` : d.next ? `Next round ${new Date(d.next).toLocaleString('en-GB')}.${d.note ? ` ${d.note}.` : ''}` : `Keep going is on until ${new Date(d.until).toLocaleString('en-GB')}.`}</p>
+      case 'continued': if (d.auto) return <details className="said"><summary>Round {d.round} started by itself{d.label && `: ${d.label}`}</summary><p className="pre small">{d.text}</p></details>; return <div className="said"><p className="pre"><b>You continued the hunt.</b> {d.text}</p>{d.scope.length > 0 && <p className="muted break">Added to the scope: <span className="mono">{d.scope.join(', ')}</span></p>}{d.target && <p className="muted break">New target: <span className="mono">{d.target}</span></p>}</div>
       case 'summary': return <><b>Summary</b><p className="pre">{d.text}</p></>
       case 'request': return (
         <button className={`req${open === d.id ? ' sel' : ''}`} onClick={() => onOpen(d.id)}>
@@ -203,6 +208,9 @@ function Event({ e, time, open, hit, onOpen }: { e: HuntEvent; time: boolean; op
       case 'blocked': return <div className="req blocked"><span className="line mono"><span>{d.method}</span><span className="break">{d.url}</span><span className="error">Blocked</span></span><span className="muted small break">{d.reason}</span></div>
       case 'finding': return <Link href={`/findings/${d.id}`}><SeverityTag severity={d.severity} /> <b>{d.title}</b></Link>
       case 'verdict': return <><VerdictTag verdict={d.verdict} /><p className="pre">{d.text}</p></>
+      case 'coverage': return d.entries > 0 && <p className="muted">Recorded {d.entries} {d.entries === 1 ? 'result' : 'results'} in the <Link href="/map">coverage table</Link></p>
+      case 'session': return <p className="muted">{d.saved ? 'Saved the session of' : 'Reused the saved session of'} test account #{d.id}</p>
+      case 'change': return <div className="said"><p><b>The target released new code.</b> A script names {d.routes.length} new {d.routes.length === 1 ? 'address' : 'addresses'}.</p><p className="muted small break mono">{d.routes.slice(0, 20).join(', ')}</p></div>
       case 'skill': return <p className="muted">Read the skill <span className="mono">{d.name}</span></p>
       case 'memory': return <p className="muted break">Saved for later hunts: <b>{d.subject}</b>. {d.text}</p>
       case 'helpers': return <><p>Started helper agents. Their work and approval requests are on their own pages.</p>{d.agents.map((a: { id: number; role: string }) => <div key={a.id}><Link href={`/hunts/${a.id}`}>#{a.id} {a.role}</Link></div>)}</>

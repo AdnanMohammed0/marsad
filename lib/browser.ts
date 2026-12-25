@@ -229,6 +229,16 @@ export class GuardedBrowser {
     return JSON.stringify(value) ?? 'undefined'
   }
 
+  async session(): Promise<string> {
+    return JSON.stringify(await this.context.storageState())
+  }
+
+  /** Replaces the cookies and storage of the browser. Returns the cookies for a page as a header value. */
+  async useSession(saved: string, url: string): Promise<string> {
+    await this.context.setStorageState(JSON.parse(saved))
+    return this.cookies(url, url, true, 'GET')
+  }
+
   url() {
     return this.page.url()
   }

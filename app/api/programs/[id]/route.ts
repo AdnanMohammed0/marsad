@@ -18,6 +18,6 @@ export const DELETE = (_: Request, ctx: Ctx) =>
   handle(async () => {
     const id = await idOf(ctx)
     if (get('SELECT id FROM hunts WHERE program_id = ?', id)) throw new Error('This program has hunts, so its record is kept')
-    run('DELETE FROM accounts WHERE program_id = ?', id)
+    for (const table of ['accounts', 'coverage', 'scripts', 'changes']) run(`DELETE FROM ${table} WHERE program_id = ?`, id)
     run('DELETE FROM programs WHERE id = ?', id)
   })

@@ -7,7 +7,7 @@ import type { Account } from '@/lib/types.ts'
 
 const STATUS = { new: 'Not confirmed', working: 'Working', rejected: 'Rejected' }
 
-export function Accounts({ programId, allowed, accounts }: { programId: number; allowed: boolean; accounts: Omit<Account, 'secret_enc'>[] }) {
+export function Accounts({ programId, allowed, accounts }: { programId: number; allowed: boolean; accounts: Omit<Account, 'secret_enc' | 'session_enc'>[] }) {
   const router = useRouter()
   const [error, setError] = useState('')
   const [shown, setShown] = useState<Record<number, string>>({})

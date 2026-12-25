@@ -1,7 +1,7 @@
 'use client'
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
-import { Copy, Repeat, X } from 'lucide-react'
+import { Copy, Image as Picture, Repeat, X } from 'lucide-react'
 import { api } from './client.ts'
 import type { HttpLog } from '@/lib/types.ts'
 
@@ -50,6 +50,7 @@ export function Inspector({ id, onClose }: { id: number; onClose: () => void }) 
         <p className="mono break">{row.method} {row.url}</p>
         <div className="actions"><span className="num">{row.error ? <span className="error">Failed</span> : <b>{row.status}</b>}{row.duration_ms !== null && <span className="muted"> in {row.duration_ms} ms</span>}</span>
           <button className="btn slight" title="Includes its cookies and tokens" onClick={() => navigator.clipboard.writeText(curl(row)).then(() => setCopied(true), (e) => setError(e.message))}><Copy />{copied ? 'Copied' : 'Copy as cURL'}</button>
+          <a className="btn slight" title="Tokens and cookies are hidden" href={`/api/http/${id}/image`} download={`request-${id}.png`}><Picture />Image</a>
           <Link className="btn slight" href={`/repeater?from=${id}`}><Repeat />Repeater</Link></div>
         <div className="tabs" role="tablist">{(['Response', 'Request'] as const).map((t) => <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>{t}</button>)}</div>
         <details open={heads} onToggle={(e) => setHeads(e.currentTarget.open)}><summary className="muted small">Headers</summary><pre style={{ marginTop: 8 }}>{lines(tab === 'Request' ? row.req_headers : row.res_headers)}</pre></details>

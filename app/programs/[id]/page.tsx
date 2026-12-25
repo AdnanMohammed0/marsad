@@ -10,5 +10,5 @@ export default async function Page({ params }: PageProps<'/programs/[id]'>) {
   const id = Number((await params).id)
   const p = Number.isInteger(id) ? get<Program>('SELECT * FROM programs WHERE id = ?', id) : undefined
   if (!p) notFound()
-  return <><h1>{p.name}</h1><ProgramForm program={p} canDelete={!get('SELECT id FROM hunts WHERE program_id = ?', id)} /><Accounts programId={id} allowed={p.accounts_allowed === 1} accounts={accountsOf(id).map(({ secret_enc: _, ...a }) => a)} /></>
+  return <><h1>{p.name}</h1><ProgramForm program={p} canDelete={!get('SELECT id FROM hunts WHERE program_id = ?', id)} /><Accounts programId={id} allowed={p.accounts_allowed === 1} accounts={accountsOf(id).map(({ secret_enc: _, session_enc: __, ...a }) => a)} /></>
 }

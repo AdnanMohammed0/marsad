@@ -13,6 +13,19 @@ export const NEW_LIMIT = 4
 export const accountsOf = (programId: number) => all<Account>('SELECT * FROM accounts WHERE program_id = ? ORDER BY id', programId)
 export const passwordOf = (a: Account) => open(a.secret_enc)
 
+/** The ways a password can be written in a request or a log. */
+export const formsOf = (password: string) => [...new Set([password, encodeURIComponent(password), new URLSearchParams([['', password]]).toString().slice(1), JSON.stringify(password).slice(1, -1)])].sort((a, b) => b.length - a.length)
+
+/** Returns a function that takes the saved passwords of a program out of what is about to be stored. Very short ones would match ordinary words. */
+export function hider(programId: number): <T>(value: T) => T {
+  const forms = accountsOf(programId).map(passwordOf).filter((p) => p.length >= 6).flatMap(formsOf)
+  const hide = (v: unknown): unknown =>
+    typeof v === 'string' ? forms.reduce((t, f) => t.replaceAll(f, '[redacted password]'), v)
+      : Array.isArray(v) ? v.map(hide)
+        : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, hide(x)])) : v
+  return <T>(value: T) => hide(value) as T
+}
+
 export function addAccount(programId: number, a: { label: string; username: string; email: string; password: string; note?: string }, huntId: number | null): number {
   return insert('accounts', {
     program_id: programId, hunt_id: huntId, label: a.label.slice(0, 100), username: a.username, email: a.email, secret_enc: seal(a.password),
