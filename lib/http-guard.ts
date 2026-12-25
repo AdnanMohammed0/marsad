@@ -125,6 +125,8 @@ export async function guardedRequest(
             durationMs: Date.now() - started,
           })
         }
+        // Some servers wrongly send a body after a HEAD answer, which would fail the request although its answer arrived.
+        if (req.method === 'HEAD') { res.on('error', () => {}); finish(); res.destroy(); return }
         res.on('data', (c: Buffer) => {
           if (truncated) return
           const room = maxBody - size

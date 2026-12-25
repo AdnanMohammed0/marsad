@@ -70,6 +70,7 @@ const MIGRATIONS = [
    ALTER TABLE http_log ADD COLUMN auto INTEGER NOT NULL DEFAULT 0;
    CREATE TABLE accounts (id INTEGER PRIMARY KEY, program_id INTEGER NOT NULL, hunt_id INTEGER, label TEXT NOT NULL, username TEXT NOT NULL,
      email TEXT NOT NULL, secret_enc TEXT NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL);`,
+  `ALTER TABLE hunts ADD COLUMN allowance TEXT;`,
 ]
 
 export const dataDir = () => path.resolve(/* turbopackIgnore: true */ process.env.MARSAD_DATA_DIR ?? 'data')

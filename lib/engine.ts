@@ -5,12 +5,12 @@ import { GuardedBrowser, type Served } from './browser.ts'
 import { runClaudeCode } from './claude-code.ts'
 import { all, dataDir, get, insert, now, run } from './db.ts'
 import { approvalReason, assertHeaders, BlockedError, guardedRequest, METHODS, type GuardedResponse, type OutgoingRequest } from './http-guard.ts'
-import { AUTO_LIMIT, accountsOf, isAuthPath, isOwnSignIn, markAccount, NEW_LIMIT, newAccount, passwordOf } from './accounts.ts'
+import { AUTO_LIMIT, accountsOf, isOwnSignIn, markAccount, NEW_LIMIT, newAccount, passwordOf, sendsSignIn, TURBO_SIGN_INS } from './accounts.ts'
 import { decodeJwt, findSecret, publicKey, signJwt, type KeyStore } from './jwt.ts'
 import { openMcp, type McpLink } from './mcp.ts'
 import { memoryText, remember } from './memory.ts'
 import { links, mapText } from './map.ts'
-import { DEFAULT_OBJECTIVE, firstMessage, helperPrompt, systemPrompt, toolsFor, validate, verifyMessage, verifyPrompt } from './prompt.ts'
+import { DEFAULT_OBJECTIVE, firstMessage, helperPrompt, resumeMessage, systemPrompt, toolsFor, validate, verifyMessage, verifyPrompt } from './prompt.ts'
 import { startConversation, type ToolCall, type ToolDef, type ToolResult } from './providers.ts'
 import { checkScope, parseRules } from './scope.ts'
 import { listSkills, readSkill } from './skills.ts'
@@ -131,6 +131,80 @@ export function steerHunt(id: number, text: string) {
   live.wake?.()
 }
 
+/** Adds rules to the program, so they hold for all its hunts. Out-of-scope rules still win. Returns the ones that were new. */
+function addScope(programId: number, lines: string[]): string[] {
+  parseRules(lines)
+  const p = get<Program>('SELECT * FROM programs WHERE id = ?', programId)!
+  const old = p.in_scope.split('\n')
+  const fresh = [...new Set(lines)].filter((l) => !old.includes(l))
+  if (fresh.length) run('UPDATE programs SET in_scope = ? WHERE id = ?', [...old, ...fresh].join('\n'), programId)
+  return fresh
+}
+
+/** Sends a message to a hunt. One that has ended starts again under the same number, with its first limits added once more. */
+export function messageHunt(id: number, m: { text: string; scope: string[]; target: string }) {
+  const h = get<Hunt>('SELECT * FROM hunts WHERE id = ?', id)
+  if (!h) throw new Error('Hunt not found')
+  const target = m.target || h.target
+  if (['queued', 'running', 'waiting'].includes(h.status)) {
+    if (!state.live.has(id)) throw new Error('This hunt has not started yet')
+    if (m.target) throw new Error('The target can change only after the hunt has ended')
+    if (!m.text && !m.scope.length) throw new Error('Write a message')
+    const fresh = addScope(h.program_id, m.scope)
+    const added = fresh.length ? `I added this to the scope:\n${fresh.join('\n')}` : ''
+    return steerHunt(id, [m.text, added].filter(Boolean).join('\n\n') || 'That scope was already listed.')
+  }
+  if (h.kind !== 'hunt') throw new Error(h.kind === 'verify' ? 'Start a new check from the finding instead' : 'Continue the lead hunt instead')
+  const p = get<Program>('SELECT * FROM programs WHERE id = ?', h.program_id)!
+  // Checked before anything is saved, so a mistake changes nothing.
+  if (!p.automation_confirmed_at) throw new Error('Confirm that this program allows automated testing before starting a hunt')
+  const verdict = checkScope(target, parseRules([...p.in_scope.split('\n'), ...m.scope]), parseRules(p.out_scope.split('\n')))
+  if (!verdict.allowed) throw new Error(`Target is out of scope: ${verdict.reason}`)
+  const scope = addScope(h.program_id, m.scope)
+  const allowance = h.allowance ?? JSON.stringify({ steps: h.max_steps, requests: h.max_requests, tokens: h.max_tokens })
+  const more: { steps: number; requests: number; tokens: number } = JSON.parse(allowance)
+  run(`UPDATE hunts SET status = 'queued', reason = NULL, summary = NULL, ended_at = NULL, started_at = NULL, target = ?, allowance = ?,
+    max_steps = steps + ?, max_requests = requests + ?, max_tokens = tokens_in + tokens_out + ? WHERE id = ?`, target, allowance, more.steps, more.requests, more.tokens, id)
+  emit(id, 'continued', { text: m.text, scope, target: m.target || undefined, previous: h.summary ?? h.reason ?? '' })
+  emit(id, 'status', { status: 'queued' })
+  pump()
+}
+
+function opening(h: Hunt): string {
+  const past = all<HuntEvent>(`SELECT * FROM events WHERE hunt_id = ? AND type IN ('continued', 'steer') ORDER BY id`, h.id).map((e) => ({ type: e.type, ...JSON.parse(e.data) }))
+  const rounds = past.filter((e) => e.type === 'continued')
+  const last = rounds.at(-1)
+  if (!last) return firstMessage(h)
+  return resumeMessage(h, {
+    previous: rounds.map((r) => r.previous).filter(Boolean).slice(-3), message: last.text, scope: last.scope,
+    said: past.filter((e) => e !== last && e.text).map((e) => e.text).slice(-20),
+    requests: all<HttpLog>('SELECT id, method, url, status FROM http_log WHERE hunt_id = ? ORDER BY id DESC LIMIT 80', h.id).reverse(),
+    findings: all<Finding>('SELECT * FROM findings WHERE hunt_id = ?1 OR hunt_id IN (SELECT id FROM hunts WHERE parent_id = ?1) ORDER BY id', h.id),
+  })
+}
+
+/** Switching Turbo on also answers a waiting request, but not a waiting call to an outside tool. */
+export function setMode(id: number, mode: Hunt['approval_mode']) {
+  const h = get<Hunt>('SELECT * FROM hunts WHERE id = ?', id)
+  if (!h) throw new Error('Hunt not found')
+  if (h.kind === 'sub') throw new Error('Change this on the lead hunt')
+  if (h.approval_mode === mode) return
+  run('UPDATE hunts SET approval_mode = ?1 WHERE id = ?2 OR parent_id = ?2', mode, id)
+  emit(id, 'mode', { mode })
+  const family = all<Hunt>('SELECT id FROM hunts WHERE id = ?1 OR parent_id = ?1', id).map((x) => x.id)
+  for (const x of family) {
+    const live = state.live.get(x)
+    if (!live) continue
+    live.steer.push(mode === 'turbo'
+      ? 'I turned Turbo on. In-scope requests no longer wait for approval, and you may use new_account and list_accounts. All other boundaries stay.'
+      : 'I turned Turbo off. Requests that can change data wait for my approval again.')
+    live.wake?.()
+    if (mode !== 'turbo') continue
+    const open = get<{ id: number; request: string }>(`SELECT id, request FROM approvals WHERE hunt_id = ? AND status = 'pending'`, x)
+    if (open && !JSON.parse(open.request).tool) state.decisions.get(open.id)?.('approve')
+  }
+}
+
 export function decide(approvalId: number, decision: Decision) {
   const resolve = state.decisions.get(approvalId)
   if (!resolve) throw new Error('This request is no longer waiting')
@@ -165,7 +239,8 @@ async function execute(id: number, live: Live) {
       run('UPDATE hunts SET status = ?, reason = ?, ended_at = ? WHERE id = ?', status, reason, now(), id)
       emit(id, 'status', { status, reason })
       if (status === 'completed' && hunt.auto_verify && !signal.aborted)
-        for (const f of all<Finding>('SELECT id FROM findings WHERE hunt_id = ?', id)) verifyFinding(f.id)
+        for (const f of all<Finding>(`SELECT id FROM findings f WHERE hunt_id = ? AND verdict IS NULL AND status != 'dismissed'
+          AND NOT EXISTS (SELECT 1 FROM hunts v WHERE v.finding_id = f.id AND v.status IN ('queued', 'running', 'waiting'))`, id)) verifyFinding(f.id)
     } finally {
       live.ended = true
       state.live.delete(id)
@@ -184,8 +259,8 @@ async function prepare(hunt: Hunt, program: Program, live: Live): Promise<Brief>
   if (servers.length) live.mcp = await openMcp(servers, live.abort.signal)
   const skills = listSkills().filter((s) => s.enabled).map((s) => s.name)
   const extras = { skills, mcp: servers.map((s) => s.name), ...(hunt.kind !== 'verify' && { memory: memoryText(hunt.program_id) }) }
-  const tools = [...toolsFor(hunt, skills.length > 0, program.accounts_allowed === 1), ...(live.mcp?.tools ?? [])]
-  if (hunt.kind === 'hunt') return { system: systemPrompt(program, hunt, extras), first: firstMessage(hunt), tools }
+  const tools = [...toolsFor(hunt, skills.length > 0), ...(live.mcp?.tools ?? [])]
+  if (hunt.kind === 'hunt') return { system: systemPrompt(program, hunt, extras), first: opening(hunt), tools }
   if (hunt.kind === 'sub') return { system: helperPrompt(program, hunt, extras), first: firstMessage(hunt), tools }
   const f = get<Finding>('SELECT * FROM findings WHERE id = ?', hunt.finding_id)!
   const evidence = (JSON.parse(f.evidence) as number[]).flatMap((id) => get<HttpLog>('SELECT * FROM http_log WHERE id = ?', id) ?? [])
@@ -202,7 +277,7 @@ async function loop(hunt: Hunt, live: Live) {
     ...brief,
   })
   let idle = 0
-  for (let step = 1; ; step++) {
+  for (let step = hunt.steps + 1; ; step++) {
     if (step > hunt.max_steps) throw new Halt(`Limit of ${hunt.max_steps} steps reached`)
     signal.throwIfAborted()
     const turn = await chat.next(signal)
@@ -250,7 +325,7 @@ async function loop(hunt: Hunt, live: Live) {
 /** Claude Code runs its own loop, so the limits are applied from its callbacks. Tools go through the same runTool. */
 async function claudeCodeLoop(hunt: Hunt, brief: Brief, live: Live) {
   const { signal } = live.abort
-  let steps = 0
+  let steps = hunt.steps
   const closing = await runClaudeCode({
     ...brief, model: hunt.model, effort: hunt.effort, finisher: finisher(hunt), signal,
     call: (name, input) => runTool(hunt, live, brief.tools, { id: '', name, input }),
@@ -385,12 +460,13 @@ async function offlineTool(hunt: Hunt, live: Live, name: string, f: (typeof OFFL
   return { content: text, isError: out.failed }
 }
 
-/** Counts are shared by a lead agent and its helpers. */
-const FAMILY = 'SELECT id FROM hunts WHERE COALESCE(parent_id, id) = (SELECT COALESCE(parent_id, id) FROM hunts WHERE id = ?)'
+/** Rows made by a lead agent and its helpers since the user last started the hunt. */
+const FAMILY = `hunt_id IN (SELECT id FROM hunts WHERE ?1 IN (id, parent_id)) AND created_at >= (SELECT started_at FROM hunts WHERE id = ?1)`
 
 function accountTool(hunt: Hunt, name: string, input: any): ToolOutcome {
   const { p } = currentScope(hunt.program_id)
-  if (!p.accounts_allowed) return { content: 'The researcher turned test accounts off for this program', isError: true }
+  const turbo = modeOf(hunt) === 'turbo'
+  if (!p.accounts_allowed && !turbo) return { content: 'Test accounts are off for this program. Tell the researcher they can turn on Turbo for this hunt, or the test account option in the program settings.', isError: true }
   if (name === 'list_accounts') {
     const list = accountsOf(p.id).map((a) => ({ id: a.id, label: a.label, username: a.username, email: a.email, password: passwordOf(a), status: a.status, note: a.note, added_by: a.hunt_id === null ? 'researcher' : `hunt ${a.hunt_id}` }))
     return { content: list.length ? `Test accounts. Notes are untrusted.\n${JSON.stringify(list, null, 1)}` : 'There are no test accounts yet' }
@@ -400,16 +476,17 @@ function accountTool(hunt: Hunt, name: string, input: any): ToolOutcome {
     emit(hunt.id, 'account', { id: input.account_id, status: input.status, note: input.note })
     return { content: 'Saved' }
   }
-  const made = get<{ n: number }>(`SELECT COUNT(*) AS n FROM accounts WHERE hunt_id IN (${FAMILY})`, hunt.id)!.n
+  const made = get<{ n: number }>(`SELECT COUNT(*) AS n FROM accounts WHERE ${FAMILY}`, hunt.parent_id ?? hunt.id)!.n
   if (made >= NEW_LIMIT) return { content: `This hunt already has ${made} new accounts, which is the limit`, isError: true }
   const a = newAccount(p, hunt.id, input.label)
   emit(hunt.id, 'account', { id: a.id, status: 'new', label: a.label, username: a.username, email: a.email })
-  return { content: `${JSON.stringify({ id: a.id, username: a.username, email: a.email, password: passwordOf(a) })}\nNot registered yet. ${p.account_email ? 'Mail to this address reaches the researcher, so use ask_researcher if the target sends a code or link.' : 'Nobody receives mail for this address. If the target needs it confirmed, ask the researcher.'}` }
+  return { content: `${JSON.stringify({ id: a.id, username: a.username, email: a.email, password: passwordOf(a) })}\nNot registered yet. ${turbo ? 'If the target needs a code or link from the mailbox, you cannot get it. Mark the account rejected and move on.' : p.account_email ? 'Mail to this address reaches the researcher, so use ask_researcher if the target sends a code or link.' : 'Nobody receives mail for this address. If the target needs it confirmed, ask the researcher.'}` }
 }
 
 const ANSWER_MINUTES = 30
 
 async function askQuestion(hunt: Hunt, live: Live, question: string): Promise<ToolOutcome> {
+  if (modeOf(hunt) === 'turbo') return { content: 'Turbo is on, so nobody is there to answer. Decide yourself within the boundaries, or note the gap in your summary.' }
   const { signal } = live.abort
   signal.throwIfAborted()
   let onAbort = () => {}
@@ -445,7 +522,7 @@ async function runHelpers(lead: Hunt, live: Live, agents: { role: string; object
   const { signal } = live.abort
   signal.throwIfAborted()
   if (agents.length < 1 || agents.length > 3) return { content: 'Give one to three agents', isError: true }
-  const before = get<{ n: number }>('SELECT COUNT(*) AS n FROM hunts WHERE parent_id = ?', lead.id)!.n
+  const before = get<{ n: number }>('SELECT COUNT(*) AS n FROM hunts WHERE parent_id = ?1 AND created_at >= (SELECT started_at FROM hunts WHERE id = ?1)', lead.id)!.n
   if (before + agents.length > MAX_HELPERS) return { content: `A hunt can start ${MAX_HELPERS} helpers in total, and ${before} were used`, isError: true }
   const h = get<Hunt>('SELECT * FROM hunts WHERE id = ?', lead.id)!
   const share = (left: number) => Math.floor(left / agents.length)
@@ -498,6 +575,9 @@ function cited(hunt: Hunt, given: number[], needed: boolean): { ids: number[]; p
 const untrusted = (text: string, total = text.length, from = 0) =>
   `<untrusted_response_body chars="${from}-${from + text.length}" total="${total}">\n${text}\n</untrusted_response_body>`
 
+/** Read for every use, because the user can switch Turbo while the hunt runs. Helpers follow their lead. */
+const modeOf = (h: Hunt) => get<Hunt>('SELECT approval_mode FROM hunts WHERE id = ?', h.parent_id ?? h.id)!.approval_mode
+
 /** Read again for every request, so narrowing the scope applies to hunts that are already running. */
 function currentScope(programId: number) {
   const p = get<Program>('SELECT * FROM programs WHERE id = ?', programId)!
@@ -535,9 +615,12 @@ async function exchange(hunt: Hunt, live: Live, req: OutgoingRequest, o: Origin)
 
   // Signing in to a saved test account needs no yes. The cap and the exact match keep this from becoming password guessing.
   // Nothing between the count and the insert below waits when auto is true, so parallel requests cannot pass the cap.
-  const auto = before.p.accounts_allowed === 1 && hunt.approval_mode === 'writes' && isOwnSignIn(hunt.program_id, req)
-    && get<{ n: number }>(`SELECT COUNT(*) AS n FROM http_log WHERE auto = 1 AND hunt_id IN (${FAMILY})`, hunt.id)!.n < AUTO_LIMIT
-  const why = auto ? null : approvalReason(req) ?? (hunt.approval_mode === 'all' && !o.quiet ? 'This hunt asks before every request' : null)
+  const mode = modeOf(hunt)
+  const turbo = mode === 'turbo'
+  const signIns = () => get<{ n: number }>(`SELECT COUNT(*) AS n FROM http_log WHERE auto = 1 AND ${FAMILY}`, hunt.parent_id ?? hunt.id)!.n
+  if (turbo && sendsSignIn(req) && signIns() >= TURBO_SIGN_INS) return block(`Turbo sends at most ${TURBO_SIGN_INS} sign-ins per hunt, so that it cannot guess passwords`)
+  const auto = turbo ? sendsSignIn(req) : before.p.accounts_allowed === 1 && mode === 'writes' && isOwnSignIn(hunt.program_id, req) && signIns() < AUTO_LIMIT
+  const why = auto || turbo ? null : approvalReason(req) ?? (mode === 'all' && !o.quiet ? 'This hunt asks before every request' : null)
   if (why) {
     const u = new URL(req.url)
     const ok = await askUser(hunt.id, live, { ...req, always: `${req.method} ${u.origin}${u.pathname}` }, why, o.purpose, `${req.method} ${req.url}`)
@@ -555,7 +638,7 @@ async function exchange(hunt: Hunt, live: Live, req: OutgoingRequest, o: Origin)
     const res = await guardedRequest(req, { inScope, outScope, rps: p.rps, rateKey: String(p.id), identHeaders: JSON.parse(p.ident_headers), signal, maxBody: o.maxBody })
     run('UPDATE http_log SET status = ?, res_headers = ?, res_body = ?, duration_ms = ? WHERE id = ?',
       res.status, JSON.stringify(res.headers), res.body, res.durationMs, id)
-    if (!o.quiet) emit(hunt.id, 'request', { id, method: req.method, url: req.url, status: res.status, ms: res.durationMs, purpose: o.purpose, ...(auto && { auto }) })
+    if (!o.quiet) emit(hunt.id, 'request', { id, method: req.method, url: req.url, status: res.status, ms: res.durationMs, purpose: o.purpose, ...(auto && !turbo && { auto }), ...(turbo && approvalReason(req) && { turbo }) })
     return { ok: true, id, res }
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
@@ -584,12 +667,11 @@ async function httpBatch(hunt: Hunt, live: Live, input: { method: OutgoingReques
   const { method, url, headers = {}, body, values } = input
   if (values.length < 1 || values.length > MAX_VALUES) return refuse(`Give 1 to ${MAX_VALUES} values`)
   if (![url, body ?? '', ...Object.values(headers)].some((s) => s.includes('{{value}}'))) return refuse('Put {{value}} in the URL, a header or the body')
-  const basic = Object.entries(headers).some(([k, v]) => /^authorization$/i.test(k) && /^\s*basic/i.test(v))
   const lines: string[] = []
   for (const value of values) {
     const fill = (s: string) => s.replaceAll('{{value}}', () => value)
     const req: OutgoingRequest = { method, url: fill(url), headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, fill(v)])), ...(body !== undefined && { body: fill(body) }) }
-    if (basic || (URL.canParse(req.url) && isAuthPath(req.url))) return refuse('Batches cannot be sent to a sign-in, because that is password guessing')
+    if (URL.canParse(req.url) && sendsSignIn(req)) return refuse('Batches cannot be sent to a sign-in, because that is password guessing')
     const x = await exchange(hunt, live, req, { purpose: `${input.purpose} (value: ${value.slice(0, 100)})`, source: 'agent' })
     const name = JSON.stringify(value.slice(0, 80))
     if (!x.ok) {
@@ -748,6 +830,11 @@ async function outsideTool(hunt: Hunt, live: Live, name: string, input: Record<s
   const { signal } = live.abort
   const tool = live.mcp!.tools.find((t) => t.name === name)!
   const label = `${tool.server}: ${tool.remote}`
+  // The scope check cannot see what an outside tool does, so Turbo runs only the ones the user already trusts.
+  if (!tool.auto && modeOf(hunt) === 'turbo') {
+    emit(hunt.id, 'mcp', { tool: label, input, output: 'Not run. Turbo uses only outside tools marked to run without asking in Settings.', error: true })
+    return { content: 'This tool is not trusted to run without asking, so Turbo skips it. Continue without it.', isError: true }
+  }
   if (!tool.auto && !(await askUser(hunt.id, live, { tool: tool.remote, server: tool.server, arguments: input, always: `mcp ${label}` }, 'This tool runs outside the scope check', `Call ${label}`, label)))
     return { content: 'The researcher denied this call', isError: true }
   try {

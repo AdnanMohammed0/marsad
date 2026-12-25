@@ -73,7 +73,7 @@ test('guessing, the cap, ask-all mode and turned-off accounts all lead back to a
 test('account tools: off by default, limited, and scope still wins', async () => {
   const off = await hunt([{ calls: [['new_account', { label: 'x' }]] }, finish])
   await ended(off.id)
-  assert.match(tools(off.seen.at(-1).messages)[0], /Unknown tool/)
+  assert.match(tools(off.seen.at(-1).messages)[0], /turn on Turbo/)
   assert.match(off.seen[0].messages[0].content, /Do not create accounts/)
   const on = await hunt([
     { calls: Array.from({ length: 5 }, () => ['new_account', { label: 'x' }] as [string, unknown]) },

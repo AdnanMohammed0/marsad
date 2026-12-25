@@ -17,7 +17,7 @@ export function huntInput(b: any): NewHunt {
     provider,
     model: required(b.model, 'Model', 200),
     effort: oneOf(b.effort, 'Reasoning', ['default', 'low', 'medium', 'high']),
-    approval_mode: oneOf(b.approval_mode, 'Approval', ['writes', 'all']),
+    approval_mode: oneOf(b.approval_mode, 'Approval', ['writes', 'all', 'turbo']),
     max_steps: number(b.max_steps, 'Steps', 1, 500),
     max_requests: number(b.max_requests, 'Requests', 1, 5000),
     max_minutes: number(b.max_minutes, 'Minutes', 1, 720),

@@ -6,6 +6,8 @@ import type { Account, Program } from './types.ts'
 
 /** Requests that sign in or sign up without asking, per hunt including its helpers. */
 export const AUTO_LIMIT = 10
+/** Turbo may also send sign-ins that match no saved account, so this cap is what keeps it from guessing passwords. */
+export const TURBO_SIGN_INS = 30
 export const NEW_LIMIT = 4
 
 export const accountsOf = (programId: number) => all<Account>('SELECT * FROM accounts WHERE program_id = ? ORDER BY id', programId)
@@ -36,6 +38,12 @@ const AUTH_SEGMENT = /^(?:user[-_]?|account[-_]?|member[-_]?|customer[-_]?)?(?:l
 export function isAuthPath(url: string): boolean {
   return AUTH_SEGMENT.test(new URL(url).pathname.split('/').filter(Boolean).at(-1) ?? '')
 }
+
+const READS = ['GET', 'HEAD', 'OPTIONS']
+/** A request that hands over a name or password, as opposed to one that only opens the form. */
+export const sendsSignIn = (req: OutgoingRequest) =>
+  Object.entries(req.headers).some(([k, v]) => /^authorization$/i.test(k) && /^\s*basic/i.test(v))
+  || (isAuthPath(req.url) && (!READS.includes(req.method) || Boolean(req.body) || [...new URL(req.url).searchParams.keys()].some((k) => /pass|pwd|pin|otp|code|user|login|email/i.test(k))))
 
 /** Fields that would ask for more than a normal account. They go to the user like any other write. */
 const ELEVATED = /admin|role|permission|privilege|staff|superuser|balance|credit|verified/i

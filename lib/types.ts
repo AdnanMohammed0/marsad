@@ -14,10 +14,13 @@ export type Account = {
 }
 export type Hunt = {
   id: number; program_id: number; target: string; objective: string; provider: ProviderId; model: string; effort: string
-  approval_mode: 'writes' | 'all'; max_steps: number; max_requests: number; max_minutes: number; max_tokens: number
+  /** 'turbo' sends everything that is in scope without asking. */
+  approval_mode: 'writes' | 'all' | 'turbo'; max_steps: number; max_requests: number; max_minutes: number; max_tokens: number
   status: HuntStatus; steps: number; requests: number; blocked: number; tokens_in: number; tokens_out: number
   cost: number | null; plan: string; summary: string | null; reason: string | null
   kind: 'hunt' | 'verify' | 'sub'; parent_id: number | null; role: string; helpers: number; finding_id: number | null; auto_verify: number; mcp: string
+  /** The limits the user first chose, as JSON. Each continuation adds them again. Null until the first one. */
+  allowance: string | null
   created_at: string; started_at: string | null; ended_at: string | null
 }
 export type HuntEvent = { id: number; hunt_id: number; type: string; data: string; created_at: string }
