@@ -7,7 +7,7 @@ export default function Programs() {
   const rows = all<Program & { hunts: number }>('SELECT p.*, (SELECT COUNT(*) FROM hunts WHERE program_id = p.id) AS hunts FROM programs p ORDER BY name')
   return (
     <>
-      <div className="head"><h1>Programs</h1><Link className="btn primary" href="/programs/new">Add a program</Link></div>
+      <div className="head"><h1>Programs</h1><div className="actions"><Link className="btn" href="/assets">All assets</Link><Link className="btn" href="/programs/new">Add a program</Link></div></div>
       <section className="card">
         {!rows.length ? <div className="empty"><p>A program holds the scope and rules that every hunt must follow.</p></div> : (
           <div className="scroll"><table>

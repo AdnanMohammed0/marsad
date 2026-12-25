@@ -68,7 +68,7 @@ export function NewHunt({ programs, providers, servers, schedule, from, programI
         </label>
       </div>
       <fieldset className="choices"><legend>Permission</legend>{MODES.map((m) => (
-        <label key={m.id} className="choice"><input type="radio" name="approval_mode" value={m.id} checked={mode === m.id} onChange={() => setMode(m.id)} /><span><b>{m.name}</b><span className="hint">{m.about}</span></span></label>))}</fieldset>
+        <label key={m.id} className={`choice${m.id === 'turbo' ? ' hot' : ''}`}><input type="radio" name="approval_mode" value={m.id} checked={mode === m.id} onChange={() => setMode(m.id)} /><span><b>{m.name}</b><span className="hint">{m.about}</span></span></label>))}</fieldset>
       {mode === 'turbo' && <p className="hint">Use Turbo only where the policy allows accounts and changes. The scope, the rate limit, the limits below and the activity log still apply, and Stop works at any time. It also covers helpers and automatic checks.</p>}
       <fieldset className="choices"><legend>Size</legend>{SIZES.map((s) => (
         <label key={s.name} className="choice"><input type="radio" name="size" checked={LIMITS.every((l) => Number(limits[l.key]) === s.limits[l.key])} onChange={() => setLimits(s.limits)} /><span><b>{s.name}</b><span className="hint">{s.about}</span></span></label>))}</fieldset>

@@ -1,6 +1,8 @@
 import type { Metadata } from 'next'
 import { cookies } from 'next/headers'
-import { GeistSans } from 'geist/font/sans'
+import '@fontsource-variable/archivo/wdth.css'
+import '@fontsource/ibm-plex-sans-arabic/400.css'
+import '@fontsource/ibm-plex-sans-arabic/600.css'
 import { GeistMono } from 'geist/font/mono'
 import { Shell } from '@/components/shell.tsx'
 import './globals.css'
@@ -13,8 +15,8 @@ export default async function Layout({ children }: { children: React.ReactNode }
   const saved = await cookies()
   const light = saved.get('theme')?.value === 'light'
   return (
-    <html lang="en" data-theme={light ? 'light' : 'dark'} className={`${GeistSans.variable} ${GeistMono.variable}`}>
-      <body><Shell light={light} slim={saved.get('slim')?.value === '1'}>{children}</Shell></body>
+    <html lang="en" data-theme={light ? 'light' : 'dark'} className={GeistMono.variable}>
+      <body><Shell light={light}>{children}</Shell></body>
     </html>
   )
 }

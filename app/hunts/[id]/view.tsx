@@ -2,9 +2,12 @@
 import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, Circle, CircleCheck, CircleDot, Copy, OctagonX, Zap } from 'lucide-react'
+import { Ask } from '@/components/ask.tsx'
+import { Inspector } from '@/components/inspector.tsx'
+import { Trace } from './trace.tsx'
 import { api } from '@/components/client.ts'
 import { compact, duration, Meter, SeverityTag, StatusTag, VerdictTag } from '@/components/ui.tsx'
-import type { Approval, Hunt, HuntEvent, HttpLog } from '@/lib/types.ts'
+import type { Approval, Hunt, HuntEvent } from '@/lib/types.ts'
 
 type Snapshot = { hunt: Hunt; events: HuntEvent[]; approval: Approval | null }
 const PLAN_ICON = { pending: Circle, active: CircleDot, done: CircleCheck }
@@ -41,6 +44,7 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
   const [group, setGroup] = useState('all')
   const [q, setQ] = useState('')
   const [behind, setBehind] = useState(false)
+  const [hit, setHit] = useState<number>()
   const [sending, setSending] = useState(false)
   const bottom = useRef<HTMLDivElement>(null)
   const active = ['queued', 'running', 'waiting'].includes(hunt.status)
@@ -95,35 +99,44 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
   const turbo = hunt.approval_mode === 'turbo'
   const needle = q.trim().toLowerCase()
   const shown = events.filter((e) => (GROUPS[group].types?.includes(e.type) ?? true) && (!needle || e.data.toLowerCase().includes(needle)))
+  const jump = (id: number) => {
+    setTab('Activity')
+    setGroup('all')
+    setQ('')
+    setHit(id)
+    // After the full list is drawn. An event without a line of its own leads to the one before it.
+    requestAnimationFrame(() => requestAnimationFrame(() => { for (let i = events.findIndex((e) => e.id === id); i >= 0; i--) { const el = document.getElementById(`e${events[i].id}`); if (el) { setHit(events[i].id); return el.scrollIntoView({ block: 'center' }) } } }))
+  }
   const step = plan.find((p) => p.status === 'active')?.text
 
   return (
     <>
       <div className="head">
-        <div><h1 className="break">{hunt.target}</h1><span className="muted small">Hunt #{hunt.id} · <Link href={`/programs/${hunt.program_id}`}>{program}</Link>{hunt.kind === 'verify' && <> · <Link href={`/findings/${hunt.finding_id}`}>Check of finding #{hunt.finding_id}</Link></>}{hunt.kind === 'sub' && <> · <Link href={`/hunts/${hunt.parent_id}`}>Helper of hunt #{hunt.parent_id}</Link>: {hunt.role}</>}</span></div>
+        <div><h1 className="break">{hunt.target.replace(/^https?:\/\//, '').replace(/\/$/, '')}</h1><span className="muted small">Hunt #{hunt.id} · <Link href={`/programs/${hunt.program_id}`}>{program}</Link>{hunt.kind === 'verify' && <> · <Link href={`/findings/${hunt.finding_id}`}>Check of finding #{hunt.finding_id}</Link></>}{hunt.kind === 'sub' && <> · <Link href={`/hunts/${hunt.parent_id}`}>Helper of hunt #{hunt.parent_id}</Link>: {hunt.role}</>}</span></div>
         <div className="actions"><StatusTag status={hunt.status} />
           {hunt.kind !== 'sub' && (active || hunt.kind === 'hunt') && <button className="switch" role="switch" aria-checked={turbo} disabled={sending} title={turbo ? 'Ask me again before changes' : 'Send in-scope requests without asking me, including changes, sign-ups and sign-ins'} onClick={() => change('mode', { mode: turbo ? 'writes' : 'turbo' })}><Zap />Turbo<i /></button>}
           {hunt.kind === 'hunt' && !active && <Link className="btn" href={`/hunts/new?from=${hunt.id}`}><Copy />Copy to a new hunt</Link>}
           {active && <button className="btn danger" onClick={() => act(`/api/hunts/${hunt.id}/stop`)}><OctagonX />Stop</button>}</div>
       </div>
       {error && <p className="error" role="alert">{error}</p>}
-      {active && <div className={`now${hunt.status === 'waiting' ? ' wait' : ''}`}><i className="pulse" /><div><b className="break">{hunt.status === 'waiting' ? (approval ? 'Waiting for your approval' : 'The agent asked you a question') : hunt.status === 'queued' ? 'Waiting for a free slot' : step ?? 'Working'}</b>{hunt.status === 'running' && <div className="muted small cut">{doing(events)}</div>}</div><span className="num muted" suppressHydrationWarning>{duration(hunt.started_at, null)}</span></div>}
+      {active && <div className="now" style={{ '--c': hunt.status === 'waiting' ? 'var(--high)' : 'var(--ice)' } as React.CSSProperties}><i className="pulse" /><div><b className="break">{hunt.status === 'waiting' ? (approval ? 'Waiting for your approval' : 'The agent asked you a question') : hunt.status === 'queued' ? 'Waiting for a free slot' : step ?? 'Working'}</b>{hunt.status === 'running' && <div className="muted small cut">{doing(events)}</div>}</div><span className="num muted" suppressHydrationWarning>{duration(hunt.started_at, null)}</span></div>}
       {hunt.reason && <section className="card" role="status">{hunt.reason}</section>}
-      <div className="hunt">
-        <section className="card">
-          <div className="tabs" role="tablist" style={{ marginBottom: 14 }}>{TABS.map((t) => <button key={t} role="tab" aria-selected={tab === t} onClick={() => { setTab(t); setQ('') }}>{t}{t !== 'Activity' && <span className="num">{count[t]}</span>}</button>)}</div>
+      <Trace events={events} onJump={jump} />
+      <div className={`hunt${open === undefined ? '' : ' wide'}`}>
+        <section className="feed">
+          <div className="tabs" role="tablist">{TABS.map((t) => <button key={t} role="tab" aria-selected={tab === t} onClick={() => { setTab(t); setQ('') }}>{t}{t !== 'Activity' && <span className="num">{count[t]}</span>}</button>)}</div>
           {(tab === 'Activity' || tab === 'Requests') && <div className="filters">
             <input type="search" aria-label="Search" placeholder={tab === 'Activity' ? 'Search the activity' : 'Search by URL, method, status or purpose'} value={q} onChange={(e) => setQ(e.target.value)} />
-            {tab === 'Activity' && Object.entries(GROUPS).map(([k, g]) => <button key={k} className="chip" aria-pressed={group === k} onClick={() => setGroup(k)}>{g.label}</button>)}
+            {tab === 'Activity' && <div className="seg">{Object.entries(GROUPS).map(([k, g]) => <button key={k} aria-pressed={group === k} onClick={() => setGroup(k)}>{g.label}</button>)}</div>}
           </div>}
-          {tab === 'Activity' && <div className="log">{shown.map((e) => <Event key={e.id} e={e} time={mounted} onOpen={setOpen} />)}{!shown.length && <p className="empty">{events.length ? 'Nothing matches.' : 'Nothing has happened yet.'}</p>}</div>}
-          {tab === 'Requests' && <Requests rows={requests} q={needle} onOpen={setOpen} />}
-          {tab === 'Findings' && (findings.length ? <div className="todo">{findings.map((f) => <Link key={f.id} href={`/findings/${f.id}`}><span style={{ width: 110 }}><SeverityTag severity={f.severity} /></span><span className="break">{f.title}</span></Link>)}</div> : <p className="empty">No findings so far.</p>)}
+          {tab === 'Activity' && <div className="log">{shown.map((e) => <Event key={e.id} e={e} time={mounted} open={open} hit={hit === e.id} onOpen={setOpen} />)}{!shown.length && <p className="empty">{events.length ? 'Nothing matches.' : 'Nothing has happened yet.'}</p>}</div>}
+          {tab === 'Requests' && <Requests rows={requests} q={needle} open={open} onOpen={setOpen} />}
+          {tab === 'Findings' && (findings.length ? <div className="todo">{findings.map((f) => <Link key={f.id} href={`/findings/${f.id}`}><span style={{ width: 110 }}><SeverityTag severity={f.severity} /></span><span className="grow break">{f.title}</span></Link>)}</div> : <p className="empty">No findings so far.</p>)}
           {tab === 'Screenshots' && (shots.length ? <div className="shots">{shots.map((x) => <a key={x.shot} href={`/api/shots/${x.shot}`} target="_blank"><img src={`/api/shots/${x.shot}`} alt={`Page at ${x.url}`} loading="lazy" /><span className="muted small cut">{x.url}</span></a>)}</div> : <p className="empty">The agent has not opened a page in the browser.</p>)}
-          {approval && <Ask key={approval.id} a={approval} act={act} />}
+          {approval && <Ask key={approval.id} a={approval} lead={hunt.parent_id ?? hunt.id} onError={setError} />}
           {(active || hunt.kind === 'hunt') && (
             <div className="composer">
-              {behind && tab === 'Activity' && <button className="btn" style={{ position: 'absolute', right: 0, top: -48 }} onClick={() => bottom.current?.scrollIntoView({ block: 'end' })}><ArrowDown />Latest</button>}
+              {behind && tab === 'Activity' && <button className="btn latest" onClick={() => bottom.current?.scrollIntoView({ block: 'end' })}><ArrowDown />Latest</button>}
               <form onSubmit={(e) => { e.preventDefault(); const f = e.currentTarget; change('steer', Object.fromEntries(new FormData(f))).then((ok) => { if (ok) f.reset() }) }}>
                 {!active && <p className="muted small">This hunt has ended. Send a message to continue it. The agent gets a record of the earlier work and the same limits again.</p>}
                 <div className="steer">
@@ -140,11 +153,11 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
           )}
           <div ref={bottom} />
         </section>
-        <aside className="aside">
-          <section className="card"><h2>Plan</h2>
+        {open !== undefined ? <div className="work"><Inspector id={open} onClose={() => setOpen(undefined)} /></div> : <aside className="aside">
+          <section><h2>Plan</h2>
             {plan.length ? <ul className="plan">{plan.map((p, i) => { const Icon = PLAN_ICON[p.status]; return <li key={i} className={p.status}><Icon aria-label={p.status} /><span>{p.text}</span></li> })}</ul> : <p className="muted">The agent has not written one yet.</p>}
           </section>
-          <section className="card" style={{ display: 'grid', gap: 12 }}><h2 style={{ margin: 0 }}>Limits</h2>
+          <section style={{ display: 'grid', gap: 12 }}><h2 style={{ margin: 0 }}>Limits</h2>
             <Meter label="Requests" used={hunt.requests} max={hunt.max_requests} />
             <Meter label="Steps" used={hunt.steps} max={hunt.max_steps} />
             <Meter label="Tokens" used={hunt.tokens_in + hunt.tokens_out} max={hunt.max_tokens} text={`${compact(hunt.tokens_in + hunt.tokens_out)} of ${compact(hunt.max_tokens)}`} />
@@ -155,25 +168,24 @@ export function HuntView({ initial, program }: { initial: Snapshot; program: str
               <dt>Model</dt><dd className="break">{hunt.model}</dd>
             </dl>
           </section>
-          <section className="card"><h2>Objective</h2><p className="pre small">{hunt.objective}</p></section>
-        </aside>
+          <section><h2>Objective</h2><p className="pre small">{hunt.objective}</p></section>
+        </aside>}
       </div>
-      {open !== undefined && <Exchange id={open} onClose={() => setOpen(undefined)} />}
     </>
   )
 }
 
-function Requests({ rows, q, onOpen }: { rows: RequestEvent[]; q: string; onOpen: (id: number) => void }) {
+function Requests({ rows, q, open, onOpen }: { rows: RequestEvent[]; q: string; open?: number; onOpen: (id: number) => void }) {
   const list = rows.filter((r) => !q || `${r.id} ${r.method} ${r.url} ${r.status ?? 'failed'} ${r.purpose}`.toLowerCase().includes(q))
   if (!list.length) return <p className="empty">{rows.length ? 'No request matches.' : 'No requests yet.'}</p>
   return (
     <div className="scroll"><table className="reqs"><thead><tr><th>Id</th><th>Request</th><th>Status</th><th>Time</th></tr></thead>
-      <tbody>{list.map((r) => <tr key={r.id}><td className="num muted">{r.id}</td><td><button className="mono" onClick={() => onOpen(r.id)}>{r.method} {r.url}</button><div className="muted small break">{r.purpose}</div></td>
+      <tbody>{list.map((r) => <tr key={r.id} className={open === r.id ? 'sel' : ''}><td className="num muted">{r.id}</td><td><button className="mono" onClick={() => onOpen(r.id)}>{r.method} {r.url}</button><div className="muted small break">{r.purpose}</div></td>
         <td className="num">{r.error ? <span className="error">Failed</span> : r.status}</td><td className="num muted">{r.ms === undefined ? '' : `${r.ms} ms`}</td></tr>)}</tbody></table></div>
   )
 }
 
-function Event({ e, time, onOpen }: { e: HuntEvent; time: boolean; onOpen: (id: number) => void }) {
+function Event({ e, time, open, hit, onOpen }: { e: HuntEvent; time: boolean; open?: number; hit: boolean; onOpen: (id: number) => void }) {
   const d = JSON.parse(e.data)
   const body = (() => {
     switch (e.type) {
@@ -184,7 +196,7 @@ function Event({ e, time, onOpen }: { e: HuntEvent; time: boolean; onOpen: (id: 
       case 'continued': return <div className="said"><p className="pre"><b>You continued the hunt.</b> {d.text}</p>{d.scope.length > 0 && <p className="muted break">Added to the scope: <span className="mono">{d.scope.join(', ')}</span></p>}{d.target && <p className="muted break">New target: <span className="mono">{d.target}</span></p>}</div>
       case 'summary': return <><b>Summary</b><p className="pre">{d.text}</p></>
       case 'request': return (
-        <button className="req" onClick={() => onOpen(d.id)}>
+        <button className={`req${open === d.id ? ' sel' : ''}`} onClick={() => onOpen(d.id)}>
           <span className="line mono"><span>{d.method}</span><span className="break">{d.url}</span><span className={d.error ? 'error' : ''}>{d.error ? 'Failed' : d.status}</span>{d.ms !== undefined && <span className="muted">{d.ms} ms</span>}</span>
           <span className="muted small break">{d.error ?? d.purpose}{d.auto && ' · Sent without asking, because it uses a saved test account'}{d.turbo && ' · Sent by Turbo without asking'}</span>
         </button>)
@@ -214,45 +226,5 @@ function Event({ e, time, onOpen }: { e: HuntEvent; time: boolean; onOpen: (id: 
     }
   })()
   if (!body) return null
-  return <div className="ev"><time dateTime={e.created_at}>{time ? new Date(e.created_at).toLocaleTimeString('en-GB') : ''}</time><div>{body}</div></div>
-}
-
-function Ask({ a, act }: { a: Approval; act: (url: string, body?: unknown) => Promise<void> }) {
-  const [sent, setSent] = useState(false)
-  const r = JSON.parse(a.request)
-  const headers = Object.entries(r.headers ?? {}).map(([k, v]) => `${k}: ${v}`).join('\n')
-  const send = (decision: 'approve' | 'always' | 'deny') => { setSent(true); act(`/api/approvals/${a.id}`, { decision }).finally(() => setSent(false)) }
-  return (
-    <section className="card ask" role="alert">
-      <h2>{r.tool ? 'Approve this tool call?' : 'Approve this request?'}</h2>
-      <p>{a.why}. The agent says: {a.purpose}</p>
-      {r.tool ? <pre>{`${r.server}: ${r.tool}\n${JSON.stringify(r.arguments, null, 2)}`}</pre> : <pre>{`${r.method} ${r.url}`}{headers && `\n${headers}`}{r.body && `\n\n${r.body}`}</pre>}
-      <div className="actions" style={{ marginTop: 14 }}><button className="btn primary" disabled={sent} onClick={() => send('approve')}>Approve once</button><button className="btn" disabled={sent} onClick={() => send('always')}>Allow for this hunt</button><button className="btn" disabled={sent} onClick={() => send('deny')}>Deny</button></div>
-      <p className="hint break" style={{ marginTop: 10 }}>“Allow for this hunt” covers every later {r.tool ? 'call to this tool' : <><span className="mono">{r.always}</span>, with any query or body</>}.</p>
-    </section>
-  )
-}
-
-export function Exchange({ id, onClose }: { id: number; onClose: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null)
-  const [row, setRow] = useState<HttpLog>()
-  const [error, setError] = useState('')
-  useEffect(() => {
-    ref.current?.showModal()
-    api<HttpLog>(`/api/http/${id}`).then(setRow, (e) => setError(e.message))
-  }, [id])
-  const lines = (j: string | null) => Object.entries(JSON.parse(j ?? '{}')).map(([k, v]) => `${k}: ${v}`).join('\n')
-  const [copied, setCopied] = useState(false)
-  const quote = (v: string) => `'${v.replaceAll("'", "'\\''")}'`
-  const curl = (r: HttpLog) => ['curl', '--path-as-is', '-i', ...(r.method === 'HEAD' ? ['-I'] : ['-X', r.method]), quote(r.url), ...Object.entries(JSON.parse(r.req_headers)).flatMap(([k, v]) => ['-H', quote(`${k}: ${v}`)]), ...(r.req_body ? ['--data-raw', quote(r.req_body)] : [])].join(' ')
-  return (
-    <dialog ref={ref} className="wide" onClose={onClose} aria-label={`Request ${id}`}>
-      <div className="head"><h2>Request {id}</h2><div className="actions">
-        {row && <button className="btn" title="Includes its cookies and tokens" onClick={() => navigator.clipboard.writeText(curl(row)).then(() => setCopied(true), (e) => setError(e.message))}>{copied ? 'Copied' : 'Copy as cURL'}</button>}
-        <Link className="btn" href={`/repeater?from=${id}`}>Open in Repeater</Link><button className="btn" onClick={() => ref.current?.close()}>Close</button></div></div>
-      {error && <p className="error">{error}</p>}
-      {row && <div className="pair" style={{ marginTop: 14 }}><div><h3 className="muted small">Request</h3><pre>{`${row.method} ${row.url}\n${lines(row.req_headers)}`}{row.req_body && `\n\n${row.req_body}`}</pre></div>
-        <div><h3 className="muted small">Response{row.duration_ms !== null && ` in ${row.duration_ms} ms`}</h3><pre>{row.error ? row.error : `${row.status}\n${lines(row.res_headers)}\n\n${row.res_body}`}</pre></div></div>}
-    </dialog>
-  )
+  return <div id={`e${e.id}`} className={`ev${hit ? ' hit' : ''}`}><time dateTime={e.created_at}>{time ? new Date(e.created_at).toLocaleTimeString('en-GB') : ''}</time><div>{body}</div></div>
 }

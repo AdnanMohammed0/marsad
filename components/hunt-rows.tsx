@@ -21,10 +21,10 @@ export function HuntRows({ rows, filters }: { rows: Row[]; filters: boolean }) {
   const list = rows.filter((h) => SHOW[show].test(h) && (!program || h.program === program) && `#${h.id} ${h.target} ${h.program}`.toLowerCase().includes(q.trim().toLowerCase()))
   return (
     <>
-      {filters && <div className="filters">
+      {filters && <div className="filters" style={{ marginBottom: 20 }}>
         <input type="search" aria-label="Search hunts" placeholder="Search by target, program or number" value={q} onChange={(e) => setQ(e.target.value)} />
         <select aria-label="Program" value={program} onChange={(e) => setProgram(e.target.value)}><option value="">All programs</option>{[...new Set(rows.map((r) => r.program))].sort().map((p) => <option key={p}>{p}</option>)}</select>
-        {(Object.keys(SHOW) as (keyof typeof SHOW)[]).map((k) => <button key={k} className="chip" aria-pressed={show === k} onClick={() => setShow(k)}>{SHOW[k].label}</button>)}
+        <div className="seg">{(Object.keys(SHOW) as (keyof typeof SHOW)[]).map((k) => <button key={k} aria-pressed={show === k} onClick={() => setShow(k)}>{SHOW[k].label}</button>)}</div>
       </div>}
       {!list.length ? <p className="empty">No hunt matches these filters.</p> : <div className="scroll"><table>
         <thead><tr><th>Hunt</th><th>Target</th><th>Status</th><th>Findings</th><th>Requests</th><th>Duration</th><th>Started</th><th></th></tr></thead>

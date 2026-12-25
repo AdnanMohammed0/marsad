@@ -4,6 +4,11 @@ import { useState } from 'react'
 import { api } from '@/components/client.ts'
 import type { Finding } from '@/lib/types.ts'
 
+export function CopyReport({ id }: { id: number }) {
+  const [state, setState] = useState('Copy as Markdown')
+  return <button className="btn" onClick={() => fetch(`/api/findings/${id}/export`).then((r) => { if (!r.ok) throw new Error(); return r.text() }).then((t) => navigator.clipboard.writeText(t)).then(() => setState('Copied'), () => setState('Could not copy'))}>{state}</button>
+}
+
 type Props = { finding: Finding; checking: boolean; providers: { id: string; label: string; model: string }[] }
 
 export function Review({ finding: f, checking, providers }: Props) {

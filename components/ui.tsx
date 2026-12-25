@@ -2,7 +2,7 @@ import { SEVERITIES, type Finding, type HuntStatus, type Severity, type Verdict 
 
 export const STATUS: Record<HuntStatus, { label: string; color: string }> = {
   queued: { label: 'Queued', color: 'var(--info)' },
-  running: { label: 'Running', color: 'var(--green)' },
+  running: { label: 'Running', color: 'var(--ice)' },
   waiting: { label: 'Needs you', color: 'var(--high)' },
   completed: { label: 'Completed', color: 'var(--done)' },
   failed: { label: 'Failed', color: 'var(--critical)' },
@@ -18,7 +18,7 @@ export const SeverityTag = ({ severity }: { severity: Severity }) => (
 export const REVIEW: Record<Finding['status'], string> = { unverified: 'Needs review', confirmed: 'Confirmed', dismissed: 'Dismissed' }
 
 export const VERDICT: Record<Verdict, { label: string; color: string }> = {
-  reproduced: { label: 'Reproduced', color: 'var(--green)' },
+  reproduced: { label: 'Reproduced', color: 'var(--ice)' },
   not_reproduced: { label: 'Not reproduced', color: 'var(--critical)' },
   inconclusive: { label: 'Inconclusive', color: 'var(--high)' },
 }
