@@ -1,0 +1,68 @@
+import crypto from 'node:crypto'
+import { all, get, insert, now, run } from './db.ts'
+import type { OutgoingRequest } from './http-guard.ts'
+import { open, seal } from './secrets.ts'
+import type { Account, Program } from './types.ts'
+
+/** Requests that sign in or sign up without asking, per hunt including its helpers. */
+export const AUTO_LIMIT = 10
+export const NEW_LIMIT = 4
+
+export const accountsOf = (programId: number) => all<Account>('SELECT * FROM accounts WHERE program_id = ? ORDER BY id', programId)
+export const passwordOf = (a: Account) => open(a.secret_enc)
+
+export function addAccount(programId: number, a: { label: string; username: string; email: string; password: string; note?: string }, huntId: number | null): number {
+  return insert('accounts', {
+    program_id: programId, hunt_id: huntId, label: a.label.slice(0, 100), username: a.username, email: a.email, secret_enc: seal(a.password),
+    status: 'new', note: a.note ?? '', created_at: now(),
+  })
+}
+
+/** The app picks the credentials, not the model, so a sign-in it lets through can only be for an account made here or by the user. */
+export function newAccount(p: Program, huntId: number, label: string): Account {
+  const tag = crypto.randomBytes(5).toString('hex')
+  const [name, domain] = (p.account_email || 'marsad@example.com').split('@')
+  const email = `${name.split('+')[0]}+${tag}@${domain}`
+  const password = `Mr7!${crypto.randomBytes(12).toString('hex')}`
+  const id = addAccount(p.id, { label, username: `mrs${tag}`, email, password }, huntId)
+  return get<Account>('SELECT * FROM accounts WHERE id = ?', id)!
+}
+
+export const markAccount = (programId: number, id: number, status: Account['status'], note: string) =>
+  run('UPDATE accounts SET status = ?, note = ? WHERE id = ? AND program_id = ?', status, note.slice(0, 500), id, programId).changes > 0
+
+const AUTH_SEGMENT = /^(?:user[-_]?|account[-_]?|member[-_]?|customer[-_]?)?(?:log[-_]?in|sign[-_]?in|sign[-_]?up|register|registration|create[-_]?account)(?:\.\w{2,5})?$/i
+
+export function isAuthPath(url: string): boolean {
+  return AUTH_SEGMENT.test(new URL(url).pathname.split('/').filter(Boolean).at(-1) ?? '')
+}
+
+/** Fields that would ask for more than a normal account. They go to the user like any other write. */
+const ELEVATED = /admin|role|permission|privilege|staff|superuser|balance|credit|verified/i
+
+/** The flat fields of a form or JSON body, or null when it has another shape, such as a list of passwords. */
+function fields(body: string): [string, string][] | null {
+  if (body.length > 8000) return null
+  let list: [string, unknown][]
+  if (body.trimStart().startsWith('{')) {
+    try {
+      const flat = (o: object): [string, unknown][] => Object.entries(o).flatMap(([k, v]) => (v && typeof v === 'object' && !Array.isArray(v) ? [[k, ''] as [string, unknown], ...flat(v)] : [[k, v] as [string, unknown]]))
+      list = flat(JSON.parse(body))
+    } catch {
+      return null
+    }
+  } else if (/^[^\s<>{}]*=/.test(body)) list = [...new URLSearchParams(body)]
+  else return null
+  if (list.some(([, v]) => Array.isArray(v)) || new Set(list.map(([k]) => k)).size !== list.length) return null
+  return list.map(([k, v]) => [k, String(v)])
+}
+
+/** True only for a plain sign-in or sign-up that carries both the name and the password of one saved account. */
+export function isOwnSignIn(programId: number, req: OutgoingRequest): boolean {
+  if (req.method !== 'POST' || !req.body || !isAuthPath(req.url) || new URL(req.url).search.includes('_method')) return false
+  if (Object.keys(req.headers).some((h) => /method-override/i.test(h))) return false
+  const list = fields(req.body)
+  if (!list || list.some(([k]) => ELEVATED.test(k) || k === '_method')) return false
+  const values = new Set(list.map(([, v]) => v))
+  return accountsOf(programId).some((a) => (values.has(a.username) || (a.email !== '' && values.has(a.email))) && values.has(passwordOf(a)))
+}
